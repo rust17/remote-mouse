@@ -11,6 +11,8 @@ export class Transport {
     private reconnectTimer: number | null = null;
     private isExplicitlyClosed = false;
 
+    private resumeSocket: WebSocket | null = null;
+
     private metrics = {
         packetsSent: 0,
         bytesSent: 0
@@ -29,6 +31,7 @@ export class Transport {
 
     public connect(url: string) {
         this.isExplicitlyClosed = false;
+        this.resumeSocket = null;
         if (this.reconnectTimer !== null) {
             clearTimeout(this.reconnectTimer);
             this.reconnectTimer = null;
@@ -45,6 +48,7 @@ export class Transport {
 
             socket.onmessage = event => {
                 if (this.ws === socket && socket.readyState === WebSocket.OPEN) {
+                    this.resumeSocket = null;
                     this.options.onMessage?.(event.data);
                 }
             };
@@ -59,7 +63,8 @@ export class Transport {
                 if (this.ws !== socket) return;
                 this.ws = null;
                 this.updateState(ConnectionStatus.Disconnected, 'status.disconnected');
-                this.scheduleReconnect(url);
+                if (this.resumeSocket === socket) this.connect(url);
+                else this.scheduleReconnect(url);
             };
 
             socket.onerror = (error) => {
@@ -76,8 +81,19 @@ export class Transport {
         }
     }
 
+    public resume(url: string, probe: () => void) {
+        if (this.isExplicitlyClosed) return;
+        if (this.ws?.readyState === WebSocket.OPEN) {
+            this.resumeSocket = this.ws;
+            probe();
+        } else {
+            this.connect(url);
+        }
+    }
+
     public disconnect() {
         this.isExplicitlyClosed = true;
+        this.resumeSocket = null;
         if (this.reconnectTimer) {
             clearTimeout(this.reconnectTimer);
             this.reconnectTimer = null;

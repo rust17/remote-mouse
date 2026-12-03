@@ -24,6 +24,13 @@ export class MediaControls {
     private expiryTimer: number | null = null;
     private feedback = 'media.unavailable';
 
+    private lastCapabilities: MediaAction[] = [];
+    private resumeUntil = 0;
+    private resumeTimer: number | null = null;
+    private queuedAction: MediaAction | null = null;
+    private probeId: number | null = null;
+    private probeTimer: number | null = null;
+
     constructor(root: HTMLElement, send: (data: ArrayBuffer | Uint8Array) => boolean, keepFocus: () => void) {
         this.root = root;
         this.send = send;
@@ -34,7 +41,14 @@ export class MediaControls {
                 if (!(event.target as HTMLElement).classList.contains('native-haptic-switch')) event.preventDefault();
             });
             button.addEventListener('click', () => {
-                if (!button.disabled) this.request(button.dataset.media as MediaAction);
+                if (!button.disabled) {
+                    const action = button.dataset.media as MediaAction;
+                    if (this.resumeUntil > Date.now()) {
+                        this.queuedAction = action;
+                        this.feedback = 'media.waiting';
+                        this.render();
+                    } else if (!this.resumeUntil) this.request(action);
+                }
                 keepFocus();
             });
         });
@@ -42,11 +56,50 @@ export class MediaControls {
             if (document.hidden) this.volumeToast.hide();
             this.updatePolling();
         });
-        window.addEventListener('pagehide', () => this.setConnected(false));
+
+        this.render();
+    }
+
+    public beginResume() {
+        this.endResume();
+        this.resumeUntil = Date.now() + 1500;
+        this.resumeTimer = window.setTimeout(() => {
+            const missed = this.queuedAction !== null;
+            this.endResume();
+            if (missed) this.showUnsent();
+        }, 1500);
+        this.render();
+    }
+
+    public endResume() {
+        this.clearProbe();
+        if (this.resumeTimer !== null) clearTimeout(this.resumeTimer);
+        this.resumeTimer = null;
+        this.resumeUntil = 0;
+        this.queuedAction = null;
+        if (this.feedback === 'media.waiting') this.feedback = 'media.unsent';
+        this.render();
+    }
+
+    public probe(reconnect: () => void) {
+        if (!this.query()) return reconnect();
+        this.probeId = this.nextQueryId;
+        this.probeTimer = window.setTimeout(reconnect, 250);
+    }
+
+    private clearProbe() {
+        if (this.probeTimer !== null) clearTimeout(this.probeTimer);
+        this.probeTimer = null;
+        this.probeId = null;
+    }
+
+    private showUnsent() {
+        this.feedback = 'media.unsent';
         this.render();
     }
 
     public setConnected(connected: boolean) {
+        this.clearProbe();
         this.connected = connected;
         this.snapshot = null;
         this.revision = -1;
@@ -58,13 +111,16 @@ export class MediaControls {
         this.nextQueryId = 0;
         this.snapshotAt = 0;
         if (this.expiryTimer !== null) clearTimeout(this.expiryTimer);
-        this.feedback = connected ? 'media.detecting' : 'media.unavailable';
+        if (!this.queuedAction && this.feedback !== 'media.unsent') {
+            this.feedback = connected ? 'media.detecting' : 'media.unavailable';
+        }
         this.render();
         if (connected) this.query();
         this.updatePolling();
     }
 
     public setMode(mode: ControlMode) {
+        if (this.mode !== mode) this.endResume();
         this.mode = mode;
         if (mode !== 'tv') this.volumeToast.hide();
         this.updatePolling();
@@ -73,7 +129,7 @@ export class MediaControls {
     private buttons() { return this.root.querySelectorAll<HTMLButtonElement>('button[data-media]'); }
 
     private query() {
-        if (!this.connected || !this.send(new Uint8Array([OP_MEDIA_QUERY]))) return;
+        if (!this.connected || !this.send(new Uint8Array([OP_MEDIA_QUERY]))) return false;
         const id = ++this.nextQueryId;
         const timer = window.setTimeout(() => {
             this.queries.delete(id);
@@ -84,6 +140,7 @@ export class MediaControls {
             }
         }, TIMEOUT);
         this.queries.set(id, { started: Date.now(), timer });
+        return true;
     }
 
     private updatePolling() {
@@ -98,7 +155,7 @@ export class MediaControls {
 
     private request(action: MediaAction) {
         const id = this.nextId = (this.nextId + 1) >>> 0;
-        if (!this.send(encodeMedia(action, id))) return;
+        if (!this.send(encodeMedia(action, id))) return this.showUnsent();
         const started = Date.now();
         const timer = window.setTimeout(() => {
             this.pending.delete(id);
@@ -135,6 +192,19 @@ export class MediaControls {
             if (showVolume && this.snapshot && this.mode === 'tv' && !document.hidden) this.volumeToast.show();
             return;
         }
+        this.lastCapabilities = message.capabilities;
+        const confirmed = message.queryId !== undefined
+            && (this.probeId === null || message.queryId >= this.probeId);
+        let queued: MediaAction | null = null;
+        if (confirmed && this.resumeUntil) {
+            queued = this.queuedAction;
+            const expired = Date.now() >= this.resumeUntil;
+            this.endResume();
+            if (queued && (expired || !message.capabilities.includes(queued))) {
+                queued = null;
+                this.showUnsent();
+            }
+        }
         this.snapshot = message;
         this.snapshotAt = now;
         this.revision = message.revision;
@@ -147,6 +217,7 @@ export class MediaControls {
             this.render();
         }, 4000);
         this.render();
+        if (queued) this.request(queued);
         if (showVolume && this.mode === 'tv' && !document.hidden) this.volumeToast.show();
     }
 
@@ -183,7 +254,8 @@ export class MediaControls {
         const pendingActions = new Set([...this.pending.values()].map(p => p.action));
         this.buttons().forEach(button => {
             const action = button.dataset.media as MediaAction;
-            button.disabled = !this.snapshot?.capabilities.includes(action) || pendingActions.has(action);
+            const capabilities = this.resumeUntil ? this.lastCapabilities : this.snapshot?.capabilities;
+            button.disabled = !capabilities?.includes(action) || pendingActions.has(action) || this.queuedAction !== null;
             button.title = this.reason(this.snapshot?.unavailable[action]);
             if (action === 'mute') {
                 const muted = this.snapshot?.state.muted;
@@ -195,6 +267,7 @@ export class MediaControls {
             if (overlay) overlay.disabled = button.disabled;
         });
         const status = this.root.querySelector<HTMLElement>('#media-unavailable')!;
+        status.classList.toggle('sr-only', this.feedback !== 'media.unsent' && this.feedback !== 'media.waiting');
         status.dataset.i18n = this.feedback;
         status.textContent = i18n.t(this.feedback as Parameters<typeof i18n.t>[0]);
         this.volumeToast.update(this.snapshot?.state ?? null);

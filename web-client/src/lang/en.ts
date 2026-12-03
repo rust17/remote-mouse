@@ -31,6 +31,7 @@ export const en: TranslationKeys = {
         backspace: 'Backspace', tab: 'Tab', up: 'Up', down: 'Down', left: 'Left', right: 'Right',
     },
     media: {
+        waiting: 'Connecting… action pending', unsent: 'Action not sent. Try again.',
         audio_dependency: 'Audio dependency missing (Windows: pycaw; Linux: pactl)', audio_permission: 'System audio permission required', audio_no_device: 'No default audio output device',
         detecting: 'Detecting media capabilities…', system_volume: 'System volume',
         hint: 'Focus the player; move the computer cursor onto the video before fullscreen',

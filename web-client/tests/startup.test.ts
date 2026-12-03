@@ -7,7 +7,7 @@ vi.mock('web-haptics', () => ({
 
 describe('startup with unavailable preference storage', () => {
     const get = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id)! as T;
-    let socket: { readyState: number; onopen?: () => void; send: ReturnType<typeof vi.fn> };
+    let socket: { readyState: number; onopen?: () => void; onclose?: () => void; onmessage?: (event: { data: string }) => void; close: ReturnType<typeof vi.fn>; send: ReturnType<typeof vi.fn> };
     let connect: ReturnType<typeof vi.fn>;
     let windowListeners: ReturnType<typeof vi.spyOn>;
     let documentListeners: ReturnType<typeof vi.spyOn>;
@@ -24,11 +24,15 @@ describe('startup with unavailable preference storage', () => {
         documentListeners = vi.spyOn(document, 'addEventListener');
         vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false })));
         vi.stubGlobal('fetch', vi.fn(() => Promise.resolve({})));
-        socket = { readyState: 0, send: vi.fn() };
+
         connect = vi.fn();
         vi.stubGlobal('WebSocket', class {
             static OPEN = 1;
-            constructor(url: string) { connect(url); return socket; }
+            constructor(url: string) {
+                connect(url);
+                socket = { readyState: 0, send: vi.fn(), close: vi.fn() };
+                return socket;
+            }
         });
     });
 
@@ -54,6 +58,56 @@ describe('startup with unavailable preference storage', () => {
         socket.onopen!();
         expect(get('status-indicator').classList.contains('status-connected')).toBe(true);
     };
+
+    it.each(['healthy', 'closed', 'silent', 'late close', 'timeout', 'locked again'] as const)(
+        'handles the first pause after waking with a %s connection', async scenario => {
+            await boot();
+            get('mode-tv').click();
+            const snapshot = (queryId: number) => socket.onmessage!({ data: JSON.stringify({
+                type: 'media_snapshot', version: 1, revision: queryId, queryId,
+                capabilities: ['play_pause'], unavailable: {},
+                state: { playing: null, fullscreen: null, volume: null, muted: null }
+            }) });
+            snapshot(1);
+            const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+            document.dispatchEvent(new Event('visibilitychange'));
+            const old = socket;
+            if (scenario === 'closed') socket.onclose!();
+            hidden.mockReturnValue(false);
+            document.dispatchEvent(new Event('visibilitychange'));
+            window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+            const pause = document.querySelector<HTMLButtonElement>('[data-media="play_pause"]')!;
+            expect(pause.disabled).toBe(false);
+            pause.click();
+            pause.click();
+            const actions = () => [...new Set([old, socket])].flatMap(s => s.send.mock.calls)
+                .map(([frame]) => new Uint8Array(frame)).filter(frame => frame[0] === 7);
+            expect(actions()).toHaveLength(0);
+            if (scenario === 'healthy') {
+                snapshot(old.send.mock.calls.filter(([frame]) => new Uint8Array(frame)[0] === 8).length);
+                vi.advanceTimersByTime(300);
+                expect(connect).toHaveBeenCalledTimes(1);
+            } else {
+                if (scenario === 'late close') old.onclose!();
+                if (scenario !== 'closed' && scenario !== 'late close') vi.advanceTimersByTime(250);
+                expect(connect).toHaveBeenCalledTimes(2);
+                if (scenario === 'timeout') {
+                    vi.advanceTimersByTime(1500);
+                    expect(get('media-unavailable').textContent).toContain('未发送');
+                }
+                if (scenario === 'locked again') {
+                    hidden.mockReturnValue(true);
+                    document.dispatchEvent(new Event('visibilitychange'));
+                }
+                socket.readyState = 1;
+                socket.onopen!();
+                snapshot(1);
+            }
+            vi.advanceTimersByTime(3100);
+            expect(actions().map(frame => frame[1])).toEqual(
+                scenario === 'timeout' || scenario === 'locked again' ? [] : [2]);
+        }
+    );
 
     it.each(['computer', 'tv'])('%s mode sends only press, move and release for a second-touch drag', async mode => {
         await boot();

@@ -179,7 +179,20 @@ class RemoteMouseApp {
 
         // Connect
         this.transport.connect(url);
-        window.addEventListener('pageshow', event => { if (event.persisted) this.transport.connect(url); });
+        let suspended = false;
+        const suspend = () => {
+            suspended = true;
+            this.media.endResume();
+        };
+        const resume = () => {
+            if (!suspended || document.hidden) return;
+            suspended = false;
+            this.media.beginResume();
+            this.transport.resume(url, () => this.media.probe(() => this.transport.connect(url)));
+        };
+        document.addEventListener('visibilitychange', () => document.hidden ? suspend() : resume());
+        window.addEventListener('pagehide', suspend);
+        window.addEventListener('pageshow', event => { if (event.persisted) resume(); });
 
         installNativeHapticTargets(document.getElementById('app')!);
 

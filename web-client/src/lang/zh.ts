@@ -29,6 +29,7 @@ export const zh = {
         backspace: '退格', tab: 'Tab', up: '上', down: '下', left: '左', right: '右',
     },
     media: {
+        waiting: '正在连接，操作待发送…', unsent: '操作未发送，请再试一次',
         audio_dependency: '缺少系统音量依赖（Windows: pycaw；Linux: pactl）', audio_permission: '缺少系统音量访问权限', audio_no_device: '没有默认音频输出设备',
         detecting: '正在探测媒体能力…', system_volume: '系统音量',
         hint: '先让播放器获得焦点；全屏前把电脑鼠标移到视频画面',
