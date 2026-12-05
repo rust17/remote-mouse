@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+# [v1.1.6] - 2026-12-05
+
+### Fixed
+
+- The phone remote now checks the connection as soon as you return after unlocking. If the connection has dropped, reconnection starts immediately.
+- Tap a media control while reconnecting and the remote briefly holds the action. It sends the action once when the computer is ready or tells you if the action expired.
+
 # [v1.1.5] - 2026-11-28
 
 ### Changed
