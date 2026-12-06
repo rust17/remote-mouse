@@ -42,6 +42,10 @@ jobs:
           python-version: '3.13'
           enable-cache: true
           cache-dependency-glob: server/uv.lock
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server-rs
       - name: Install Linux runtime and test dependencies
         if: inputs.platform == 'linux'
         run: |
@@ -71,6 +75,8 @@ jobs:
       - name: Test web client
         working-directory: web-client
         run: npm run test -- --run
+      - name: Test native Rust server
+        run: cargo test --workspace --manifest-path server-rs/Cargo.toml
       - name: Test server and packaging
         env:
           BUILD_PLATFORM: ${{ inputs.platform }}

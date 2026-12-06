@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import platform
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -51,6 +52,48 @@ def make_windows_version(generated, version):
     (generated / "windows-version.txt").write_text(text, encoding="utf-8")
 
 
+def build_rust_binaries(host: str) -> Path:
+    manifest = ROOT / "server-rs/Cargo.toml"
+    cmd = ["cargo", "build", "--release", "--manifest-path", str(manifest), "--bin", "RemoteMouse"]
+    if host == "windows":
+        cmd.extend(["--bin", "RemoteMouseInput"])
+    run(*cmd)
+    return ROOT / "server-rs/target/release"
+
+
+def assemble_macos_bundle(
+    app: Path, binary: Path, generated: Path, version: str, web_dist: Path, assets: Path
+) -> None:
+    numeric_version = version.split("-", 1)[0].split("+", 1)[0]
+    macos_dir = app / "Contents/MacOS"
+    resources_dir = app / "Contents/Resources"
+    macos_dir.mkdir(parents=True)
+    resources_dir.mkdir(parents=True)
+    target_bin = macos_dir / "RemoteMouse"
+    shutil.copy2(binary, target_bin)
+    target_bin.chmod(0o755)
+    shutil.copy2(generated / "app.icns", resources_dir / "app.icns")
+    shutil.copytree(web_dist, resources_dir / "web_dist")
+    shutil.copytree(assets, resources_dir / "assets")
+    info_plist = {
+        "CFBundleName": "Remote Mouse",
+        "CFBundleDisplayName": "Remote Mouse",
+        "CFBundleIdentifier": "io.github.rust17.remote-mouse",
+        "CFBundleExecutable": "RemoteMouse",
+        "CFBundlePackageType": "APPL",
+        "CFBundleIconFile": "app.icns",
+        "CFBundleShortVersionString": numeric_version,
+        "CFBundleVersion": numeric_version,
+        "RemoteMouseBuildVersion": version,
+        "LSUIElement": True,
+        "NSHighResolutionCapable": True,
+    }
+    with (app / "Contents/Info.plist").open("wb") as stream:
+        plistlib.dump(info_plist, stream)
+    run("codesign", "--force", "--deep", "--sign", "-", app)
+    run("codesign", "--verify", "--deep", "--strict", app)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -79,13 +122,13 @@ def main():
     version = validate_version(args.version or f"{project_version}-dev.{commit[:12]}")
     names = artifact_names(version, host, arch)
     source_dirty = bool(git("status", "--porcelain"))
-    node_major = subprocess.check_output(
-        ["node", "-p", "process.versions.node.split('.')[0]"], text=True
-    ).strip()
-    if node_major != "22":
-        parser.error("Node.js 22 is required")
-    npm = "npm.cmd" if sys.platform == "win32" else "npm"
     if not args.skip_web:
+        node_major = subprocess.check_output(
+            ["node", "-p", "process.versions.node.split('.')[0]"], text=True
+        ).strip()
+        if node_major != "22":
+            parser.error("Node.js 22 is required")
+        npm = "npm.cmd" if sys.platform == "win32" else "npm"
         run(npm, "ci", cwd=ROOT / "web-client")
         run(npm, "run", "build", cwd=ROOT / "web-client")
     if not (ROOT / "web-client/dist/index.html").is_file():
@@ -100,44 +143,18 @@ def main():
     products.mkdir()
     make_icons(generated)
     make_windows_version(generated, version)
-    env = dict(os.environ, REMOTE_MOUSE_GENERATED=str(generated), REMOTE_MOUSE_VERSION=version)
-    run(
-        sys.executable,
-        "-m",
-        "PyInstaller",
-        "--clean",
-        "--noconfirm",
-        "--distpath",
-        output / "dist",
-        "--workpath",
-        output / "work",
-        ROOT / "packaging/RemoteMouse.spec",
-        env=env,
-    )
-    app_dir = output / "dist/RemoteMouse"
-    if host == "windows":
-        run(
-            sys.executable,
-            "-m",
-            "PyInstaller",
-            "--clean",
-            "--noconfirm",
-            "--distpath",
-            output / "helper",
-            "--workpath",
-            output / "helper-work",
-            ROOT / "packaging/WindowsInput.spec",
-            env=env,
-        )
-        shutil.copy2(
-            output / "helper/RemoteMouseInput.exe", app_dir / "RemoteMouseInput.exe"
-        )
+    rust_release = build_rust_binaries(host)
+    web_dist = ROOT / "web-client/dist"
+    assets_dir = ROOT / "server/src/server/assets"
+
     if host == "macos":
         app = output / "dist/RemoteMouse.app"
-        run("codesign", "--verify", "--deep", "--strict", app)
+        assemble_macos_bundle(
+            app, rust_release / "RemoteMouse", generated, version, web_dist, assets_dir
+        )
         stage = output / "dmg"
         stage.mkdir()
-        # ditto preserves the bundle's framework/resource symlinks and executable modes.
+        # ditto preserves the bundle's resource symlinks and executable modes.
         run("ditto", app, stage / app.name)
         (stage / "Applications").symlink_to("/Applications", target_is_directory=True)
         run(
@@ -153,6 +170,12 @@ def main():
             products / names[0],
         )
     elif host == "windows":
+        app_dir = output / "dist/RemoteMouse"
+        app_dir.mkdir(parents=True)
+        shutil.copy2(rust_release / "RemoteMouse.exe", app_dir / "RemoteMouse.exe")
+        shutil.copy2(rust_release / "RemoteMouseInput.exe", app_dir / "RemoteMouseInput.exe")
+        shutil.copytree(web_dist, app_dir / "_internal/web_dist")
+        shutil.copytree(assets_dir, app_dir / "_internal/assets")
         compiler = (
             args.iscc
             or shutil.which("ISCC")
@@ -178,6 +201,13 @@ def main():
             base_dir=app_dir.name,
         )
     else:
+        app_dir = output / "dist/RemoteMouse"
+        app_dir.mkdir(parents=True)
+        target_bin = app_dir / "RemoteMouse"
+        shutil.copy2(rust_release / "RemoteMouse", target_bin)
+        target_bin.chmod(0o755)
+        shutil.copytree(web_dist, app_dir / "_internal/web_dist")
+        shutil.copytree(assets_dir, app_dir / "_internal/assets")
         shutil.copy2(ROOT / "packaging/LINUX_README.txt", app_dir / "README.txt")
         shutil.copy2(ROOT / "packaging/RemoteMouse.desktop", app_dir / "RemoteMouse.desktop")
         with tarfile.open(products / names[0], "w:gz") as archive:

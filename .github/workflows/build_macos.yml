@@ -5,6 +5,7 @@ on:
     branches: [master]
     paths:
       - 'server/**'
+      - 'server-rs/**'
       - 'web-client/**'
       - 'packaging/**'
       - '.github/workflows/build_macos.yml'
