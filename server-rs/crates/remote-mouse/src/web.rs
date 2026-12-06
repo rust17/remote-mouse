@@ -213,6 +213,13 @@ fn handle_connection(stream: TcpStream, peer: Option<SocketAddr>, ctx: Arc<Serve
                 );
                 if stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok() {
                     let _ = stream.set_read_timeout(None);
+                    // Enable OS-level TCP keepalive so dead sockets from locked phones are reaped
+                    // in the kernel with zero userspace wakeups.
+                    let sock_ref = socket2::SockRef::from(&stream);
+                    let ka = socket2::TcpKeepalive::new()
+                        .with_time(Duration::from_secs(20))
+                        .with_interval(Duration::from_secs(5));
+                    let _ = sock_ref.set_tcp_keepalive(&ka);
                     handle_websocket(stream, peer, ctx);
                 }
             }
@@ -270,7 +277,13 @@ fn handle_connection(stream: TcpStream, peer: Option<SocketAddr>, ctx: Arc<Serve
                     let res = if is_head {
                         write_http_head(reader.get_mut(), "200 OK", content_type, bytes.len(), keep_alive)
                     } else {
-                        write_http_response(reader.get_mut(), "200 OK", content_type, &bytes, keep_alive)
+                        write_http_response(
+                            reader.get_mut(),
+                            "200 OK",
+                            content_type,
+                            &bytes,
+                            keep_alive,
+                        )
                     };
                     if res.is_err() {
                         return;
@@ -433,6 +446,7 @@ fn write_http_response<W: Write>(
         writer,
         "HTTP/1.1 {status}\r\n\
          Server: RemoteMouse-Rust\r\n\
+         Cache-Control: no-cache\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Connection: {conn}\r\n\r\n",

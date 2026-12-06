@@ -1157,10 +1157,10 @@ impl DesktopMouse {
             }
             PipeCommand::Scroll { sx, sy } => {
                 if sy != 0 {
-                    self.send(&[make_mouse(0, 0, (sy as i32 * 120) as u32, MOUSEEVENTF_WHEEL)])?;
+                    self.send(&[make_mouse(0, 0, (sy as i32) as u32, MOUSEEVENTF_WHEEL)])?;
                 }
                 if sx != 0 {
-                    self.send(&[make_mouse(0, 0, (sx as i32 * 120) as u32, MOUSEEVENTF_HWHEEL)])?;
+                    self.send(&[make_mouse(0, 0, (sx as i32) as u32, MOUSEEVENTF_HWHEEL)])?;
                 }
             }
             PipeCommand::Drag { pressed } => {

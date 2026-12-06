@@ -729,10 +729,12 @@ impl InputBackend for WindowsInput {
                 }
                 let mut ok = true;
                 if sy != 0 {
+                    // Match pyautogui._pyautogui_win._scroll: raw delta units (1/120 notch)
+                    // so UI scroll sensitivity scales smoothly instead of saturating at 120x.
                     ok &= send_inputs(&[make_mouse_input(
                         0,
                         0,
-                        (sy as i32 * 120) as u32,
+                        (sy as i32) as u32,
                         MOUSEEVENTF_WHEEL,
                     )]);
                 }
@@ -740,7 +742,7 @@ impl InputBackend for WindowsInput {
                     ok &= send_inputs(&[make_mouse_input(
                         0,
                         0,
-                        (sx as i32 * 120) as u32,
+                        (sx as i32) as u32,
                         MOUSEEVENTF_HWHEEL,
                     )]);
                 }

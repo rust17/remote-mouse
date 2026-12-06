@@ -177,15 +177,27 @@ impl MdnsResponder {
                         match_query(&buf[..len], &hostname, &service_instance)
                     {
                         if want_a || want_srv {
-                            let packet = build_response(
-                                &hostname,
-                                &service_instance,
-                                local_ip,
-                                port,
-                                120,
-                                want_srv,
-                            );
-                            if unicast {
+                            let is_legacy_unicast = src.port() != MDNS_PORT;
+                            let packet = if is_legacy_unicast {
+                                build_legacy_unicast_response(
+                                    &buf[..len],
+                                    &hostname,
+                                    &service_instance,
+                                    local_ip,
+                                    port,
+                                    want_srv,
+                                )
+                            } else {
+                                build_response(
+                                    &hostname,
+                                    &service_instance,
+                                    local_ip,
+                                    port,
+                                    120,
+                                    want_srv,
+                                )
+                            };
+                            if unicast || is_legacy_unicast {
                                 let _ = socket.send_to(&packet, src);
                             } else {
                                 let _ = socket.send_to(&packet, dest);
@@ -432,6 +444,60 @@ fn build_response(
     out
 }
 
+/// RFC 6762 Section 6.7: legacy unicast queries (source port != 5353) require
+/// echoing the transaction ID and question section with TTL <= 10s.
+fn build_legacy_unicast_response(
+    query: &[u8],
+    hostname: &str,
+    service_instance: &str,
+    ip: Ipv4Addr,
+    port: u16,
+    include_service: bool,
+) -> Vec<u8> {
+    let qdcount = if query.len() >= 12 {
+        u16::from_be_bytes([query[4], query[5]])
+    } else {
+        0
+    };
+    let mut offset = 12usize;
+    for _ in 0..qdcount {
+        let Some((_, next)) = decode_name(query, offset) else {
+            return build_response(hostname, service_instance, ip, port, 10, include_service);
+        };
+        if next + 4 > query.len() {
+            return build_response(hostname, service_instance, ip, port, 10, include_service);
+        }
+        offset = next + 4;
+    }
+
+    let ancount: u16 = if include_service { 4 } else { 1 };
+    let mut out = Vec::with_capacity(offset + 256);
+    out.extend_from_slice(&query[0..2]); // echo Transaction ID
+    out.extend_from_slice(&[0x84, 0x00]); // Response + Authoritative
+    out.extend_from_slice(&qdcount.to_be_bytes());
+    out.extend_from_slice(&ancount.to_be_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&query[12..offset]); // echo Question section
+
+    push_record(&mut out, hostname, TYPE_A, CLASS_IN, 10, &ip.octets());
+    if include_service {
+        let mut ptr_data = Vec::new();
+        encode_name(&mut ptr_data, service_instance);
+        push_record(&mut out, SERVICE_TYPE, TYPE_PTR, CLASS_IN, 10, &ptr_data);
+
+        let mut srv_data = Vec::new();
+        srv_data.extend_from_slice(&0u16.to_be_bytes());
+        srv_data.extend_from_slice(&0u16.to_be_bytes());
+        srv_data.extend_from_slice(&port.to_be_bytes());
+        encode_name(&mut srv_data, hostname);
+        push_record(&mut out, service_instance, TYPE_SRV, CLASS_IN, 10, &srv_data);
+
+        let txt = b"\x06path=/";
+        push_record(&mut out, service_instance, TYPE_TXT, CLASS_IN, 10, txt);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -473,5 +539,26 @@ mod tests {
         );
         assert_eq!(resp[2], 0x84);
         assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 4);
+    }
+
+    #[test]
+    fn builds_rfc6762_legacy_unicast_response() {
+        let mut query = vec![0x12, 0x34, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        encode_name(&mut query, "remote-mouse.local.");
+        query.extend_from_slice(&TYPE_A.to_be_bytes());
+        query.extend_from_slice(&CLASS_IN.to_be_bytes());
+
+        let resp = build_legacy_unicast_response(
+            &query,
+            "remote-mouse.local.",
+            "Remote Mouse Service._http._tcp.local.",
+            Ipv4Addr::new(192, 168, 31, 201),
+            9997,
+            false,
+        );
+        assert_eq!(&resp[0..2], &[0x12, 0x34]); // echoed Transaction ID
+        assert_eq!(u16::from_be_bytes([resp[4], resp[5]]), 1); // echoed QDCOUNT
+        assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 1); // ANCOUNT
+        assert_eq!(&resp[resp.len() - 4..], &[192, 168, 31, 201]);
     }
 }
