@@ -31,11 +31,3 @@ jobs:
       runner: macos-15
       source_sha: ${{ inputs.source_sha || github.sha }}
       version: ${{ inputs.version || '' }}
-  build-x86_64:
-    uses: ./.github/workflows/build_platform.yml
-    with:
-      platform: macos
-      arch: x86_64
-      runner: macos-15-intel
-      source_sha: ${{ inputs.source_sha || github.sha }}
-      version: ${{ inputs.version || '' }}

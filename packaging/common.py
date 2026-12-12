@@ -9,7 +9,7 @@ VERSION_PATTERN = re.compile(
     r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
 )
-TARGETS = (("macos", "arm64"), ("macos", "x86_64"), ("windows", "x86_64"), ("linux", "x86_64"))
+TARGETS = (("macos", "arm64"), ("windows", "x86_64"), ("linux", "x86_64"))
 
 
 def validate_version(version: str) -> str:

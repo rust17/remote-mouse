@@ -31,8 +31,8 @@ def products(tmp_path):
 
 def test_verify_complete_same_commit_release(products):
     manifest = release.verify_artifacts(products, VERSION, COMMIT)
-    assert len(manifest["builds"]) == 4
-    assert len(manifest["files"]) == 5
+    assert len(manifest["builds"]) == 3
+    assert len(manifest["files"]) == 4
 
 
 def test_release_cli_writes_manifest_and_download_checksums(products):
@@ -54,7 +54,7 @@ def test_release_cli_writes_manifest_and_download_checksums(products):
     manifest = json.loads((products / "build-manifest.json").read_text())
     assert (manifest["version"], manifest["commit"]) == (VERSION, COMMIT)
     records = (products / "SHA256SUMS.txt").read_text().splitlines()
-    assert len(records) == 10  # Five packages, four platform manifests, one combined manifest.
+    assert len(records) == 8  # Four packages, three platform manifests, one combined manifest.
     for line in records:
         digest, filename = line.split("  ", 1)
         assert file_record(products / filename)["sha256"] == digest

@@ -66,7 +66,7 @@ For a version that needs no installation, download `-portable.zip`, extract the 
 
 #### macOS
 
-1. For an M-series Mac, choose `macos-arm64`; for an Intel Mac, choose `macos-x86_64`.
+1. Download the `macos-arm64` file (for Apple Silicon Macs).
 2. Open the downloaded file, drag **RemoteMouse** into Applications and launch it. Look for its icon in the menu bar.
 3. Go to **System Settings > Privacy & Security > Accessibility** and enable RemoteMouse. This lets it control your mouse and keyboard.
 

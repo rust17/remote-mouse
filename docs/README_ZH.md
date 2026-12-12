@@ -66,7 +66,7 @@
 
 #### macOS
 
-1. M 系列芯片的 Mac 选择 `macos-arm64`，Intel 芯片选择 `macos-x86_64`。
+1. 下载 `macos-arm64` 安装文件（适用于 Apple Silicon / M 系列芯片 Mac）。
 2. 打开下载的文件，将 **RemoteMouse** 拖入 Applications（应用程序）并启动，图标会出现在菜单栏。
 3. 在 **系统设置 > 隐私与安全性 > 辅助功能** 中启用 RemoteMouse，允许它操作鼠标和键盘。
 
