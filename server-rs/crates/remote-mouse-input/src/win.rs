@@ -30,8 +30,9 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     DuplicateTokenEx, GetTokenInformation, RevertToSelf,
     SecurityImpersonation, SetKernelObjectSecurity, SetTokenInformation, TokenElevation,
-    TokenPrimary, TokenSessionId, TokenUser, DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES,
-    TOKEN_ALL_ACCESS, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+    TokenPrimary, TokenSessionId, TokenUIAccess, TokenUser, DACL_SECURITY_INFORMATION,
+    SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY,
+    TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
@@ -976,7 +977,22 @@ fn foreground_elevated() -> bool {
         {
             return true;
         }
-        elev.TokenIsElevated != 0
+        if elev.TokenIsElevated != 0 {
+            return true;
+        }
+        let mut ui_access = 0u32;
+        let mut ui_size = 0u32;
+        if GetTokenInformation(
+            token,
+            TokenUIAccess,
+            (&mut ui_access as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            &mut ui_size,
+        ) == 0
+        {
+            return true;
+        }
+        ui_access != 0
     }
 }
 

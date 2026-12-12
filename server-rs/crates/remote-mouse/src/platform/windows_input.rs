@@ -10,8 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_input_proto::{
-    encode, identity, key_code, pipe_name, PipeCommand, FAILED, HANDLED, MODIFIER_VK_CODES, NORMAL,
-    VERSION,
+    encode, identity, key_code, pipe_name, requires_privileged_input, PipeCommand, FAILED, HANDLED,
+    MODIFIER_VK_CODES, NORMAL, VERSION,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE,
@@ -19,7 +19,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
-    GetTokenInformation, TokenElevation, TokenUser, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+    TokenUIAccess, TokenUser, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
@@ -360,6 +361,25 @@ pub fn uac_status() -> &'static str {
     }
 }
 
+pub fn ensure_uac_enabled() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let is_app = exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("remotemouse.exe"));
+    let has_helper = exe
+        .parent()
+        .is_some_and(|dir| dir.join("RemoteMouseInput.exe").is_file());
+    if !is_app || !has_helper || uac_status() == "enabled" {
+        return;
+    }
+    if let Err(err) = change_uac(true) {
+        log_warn!("Default UAC mouse setup did not finish: {err}");
+    }
+}
+
 pub fn change_uac(enable: bool) -> std::io::Result<()> {
     let sid = current_process_sid()?;
     if !enable && !install_directory(&sid)?.exists() {
@@ -425,12 +445,71 @@ pub fn change_uac(enable: bool) -> std::io::Result<()> {
     Ok(())
 }
 
+unsafe fn token_privilege(token: HANDLE) -> Option<(u32, bool)> {
+    let mut size = 0u32;
+    GetTokenInformation(token, TokenIntegrityLevel, ptr::null_mut(), 0, &mut size);
+    if size < std::mem::size_of::<TOKEN_MANDATORY_LABEL>() as u32 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    if GetTokenInformation(
+        token,
+        TokenIntegrityLevel,
+        buf.as_mut_ptr().cast(),
+        size,
+        &mut size,
+    ) == 0
+    {
+        return None;
+    }
+    let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+    if label.Label.Sid.is_null() {
+        return None;
+    }
+    let count_ptr = GetSidSubAuthorityCount(label.Label.Sid);
+    if count_ptr.is_null() || *count_ptr == 0 {
+        return None;
+    }
+    let rid_ptr = GetSidSubAuthority(label.Label.Sid, (*count_ptr - 1) as u32);
+    if rid_ptr.is_null() {
+        return None;
+    }
+    let integrity_rid = *rid_ptr;
+
+    let mut ui_access = 0u32;
+    let mut ui_size = 0u32;
+    if GetTokenInformation(
+        token,
+        TokenUIAccess,
+        (&mut ui_access as *mut u32).cast(),
+        std::mem::size_of::<u32>() as u32,
+        &mut ui_size,
+    ) == 0
+    {
+        return None;
+    }
+    Some((integrity_rid, ui_access != 0))
+}
+
+fn current_process_privilege() -> Option<(u32, bool)> {
+    static SELF_PRIV: OnceLock<Option<(u32, bool)>> = OnceLock::new();
+    *SELF_PRIV.get_or_init(|| unsafe {
+        let mut token: HANDLE = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let _tok = OwnedHandle(token);
+        token_privilege(token)
+    })
+}
+
 fn foreground_elevated() -> bool {
     unsafe {
         let hwnd = GetForegroundWindow();
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == 0 {
+        // Never route input for our own windows (e.g. tray context menu) through the UAC helper.
+        if pid == 0 || pid == GetCurrentProcessId() {
             return false;
         }
         let proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -443,19 +522,12 @@ fn foreground_elevated() -> bool {
             return true;
         }
         let _tok = OwnedHandle(token);
-        let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
-        let mut size = 0u32;
-        if GetTokenInformation(
-            token,
-            TokenElevation,
-            (&mut elev as *mut TOKEN_ELEVATION).cast(),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut size,
-        ) == 0
-        {
+        let (Some((cur_il, cur_ui)), Some((tgt_il, tgt_ui))) =
+            (current_process_privilege(), token_privilege(token))
+        else {
             return true;
-        }
-        elev.TokenIsElevated != 0
+        };
+        requires_privileged_input(cur_il, cur_ui, tgt_il, tgt_ui)
     }
 }
 

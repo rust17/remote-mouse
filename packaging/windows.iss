@@ -48,9 +48,9 @@ begin
                 SW_HIDE, ewWaitUntilTerminated, ResultCode) then
       ResultCode := -1;
     if ResultCode <> 0 then begin
-      Log('UAC mouse support was not enabled. It can be repaired from the tray.');
+      Log('UAC mouse support was not enabled during setup.');
       if not WizardSilent then
-        MsgBox('UAC mouse control was not enabled. Use Enable / Repair in the tray menu to finish setup.',
+        MsgBox('UAC mouse control was not enabled. Restart Remote Mouse and approve the administrator prompt to finish setup.',
                mbInformation, MB_OK);
     end;
   end;

@@ -1,6 +1,7 @@
 import argparse
 import signal
 import sys
+import threading
 
 from loguru import logger
 
@@ -18,6 +19,20 @@ def parse_args():
     group.add_argument("--enable-uac", action="store_true")
     group.add_argument("--disable-uac", action="store_true")
     return parser.parse_args()
+
+
+def _ensure_windows_uac():
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return
+    from server.windows.input import status
+    from server.windows.manage import change
+
+    if status() == "enabled":
+        return
+    try:
+        change(True)
+    except (OSError, RuntimeError) as error:
+        logger.warning("Default UAC mouse setup did not finish: {}", error)
 
 
 def main():
@@ -79,6 +94,9 @@ def main():
     try:
         # 5. Start Services (mDNS + Web Server)
         service_manager.start()
+
+        if sys.platform == "win32" and getattr(sys, "frozen", False):
+            threading.Thread(target=_ensure_windows_uac, daemon=True).start()
 
         # 6. Start Tray Icon (Main Thread Blocking)
         tray.run()

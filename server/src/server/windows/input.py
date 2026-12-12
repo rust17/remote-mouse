@@ -164,6 +164,25 @@ _ordinary_drag = False
 _secure_input_active = False
 
 
+def requires_privileged_input(
+    current_il: int,
+    current_ui_access: bool,
+    target_il: int,
+    target_ui_access: bool,
+) -> bool:
+    """Return whether Windows UIPI blocks input from current process to target."""
+    return target_il > current_il or (
+        target_il == current_il and target_ui_access and not current_ui_access
+    )
+
+
+def _foreground_protected(native_api) -> bool:
+    check_fn = getattr(native_api, "foreground_needs_helper", None)
+    if check_fn is not None:
+        return bool(check_fn())
+    return bool(native_api.foreground_elevated())
+
+
 @contextmanager
 def ordinary_modifiers(mask):
     """Release our modifiers even if a shortcut activates a privileged window."""
@@ -181,7 +200,7 @@ def ordinary_modifiers(mask):
                 name = n.c.create_unicode_buffer(64)
                 try:
                     n.check(n.GetUserObjectInformation(desktop, 2, name, n.c.sizeof(name), None))
-                    protected = name.value.casefold() != "default" or n.foreground_elevated()
+                    protected = name.value.casefold() != "default" or _foreground_protected(n)
                 finally:
                     n.CloseDesktop(desktop)
             if protected:
@@ -205,7 +224,7 @@ def resume_ordinary():
     name = n.c.create_unicode_buffer(64)
     try:
         n.check(n.GetUserObjectInformation(desktop, 2, name, n.c.sizeof(name), None))
-        if name.value.casefold() != "default" or n.foreground_elevated():
+        if name.value.casefold() != "default" or _foreground_protected(n):
             return False
     finally:
         n.CloseDesktop(desktop)
@@ -231,7 +250,7 @@ def route(action, **kwargs):
         name = n.c.create_unicode_buffer(64)
         try:
             n.check(n.GetUserObjectInformation(desktop, 2, name, n.c.sizeof(name), None))
-            if name.value.casefold() == "default" and not n.foreground_elevated():
+            if name.value.casefold() == "default" and not _foreground_protected(n):
                 resume_ordinary()
                 if action == DRAG:
                     _ordinary_drag = kwargs.get("button") == 1

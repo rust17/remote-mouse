@@ -175,6 +175,12 @@ fn main() {
     let local_ip = get_local_ip().to_string();
     log_info!("Ready at http://{local_ip}:{bound_port}");
 
+    #[cfg(windows)]
+    std::thread::Builder::new()
+        .name("uac-setup".into())
+        .spawn(platform::windows_input::ensure_uac_enabled)
+        .ok();
+
     let mgr_restart = Arc::clone(&service_manager);
     let mgr_exit = Arc::clone(&service_manager);
     let callbacks = TrayCallbacks {

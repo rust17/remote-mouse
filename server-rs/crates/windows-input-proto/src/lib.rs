@@ -235,6 +235,17 @@ pub fn decode(data: &[u8]) -> Result<PipeCommand, ProtocolError> {
     })
 }
 
+/// Returns whether Windows UIPI blocks the current process from injecting input
+/// into a foreground window on the default desktop, requiring the SYSTEM helper.
+pub fn requires_privileged_input(
+    current_il: u32,
+    current_ui_access: bool,
+    target_il: u32,
+    target_ui_access: bool,
+) -> bool {
+    target_il > current_il || (target_il == current_il && target_ui_access && !current_ui_access)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,5 +299,24 @@ mod tests {
         assert!(!is_valid_sid("not-a-sid"));
         assert!(identity("S-1-5-21-100-200-1001").starts_with("RemoteMouseInput-"));
         assert_eq!(identity("S-1-5-21-100-200-1001").len(), 17 + 16);
+    }
+
+    #[test]
+    fn uipi_privilege_comparison() {
+        const MEDIUM: u32 = 0x2000;
+        const HIGH: u32 = 0x3000;
+        const SYSTEM: u32 = 0x4000;
+
+        // Medium process: ordinary OK; High / UIAccess / System require helper.
+        assert!(!requires_privileged_input(MEDIUM, false, MEDIUM, false));
+        assert!(requires_privileged_input(MEDIUM, false, HIGH, false));
+        assert!(requires_privileged_input(MEDIUM, false, MEDIUM, true));
+        assert!(requires_privileged_input(MEDIUM, false, SYSTEM, false));
+
+        // Elevated (High) process: ordinary and High windows OK directly; UIAccess / System require helper.
+        assert!(!requires_privileged_input(HIGH, false, MEDIUM, false));
+        assert!(!requires_privileged_input(HIGH, false, HIGH, false));
+        assert!(requires_privileged_input(HIGH, false, HIGH, true));
+        assert!(requires_privileged_input(HIGH, false, SYSTEM, false));
     }
 }

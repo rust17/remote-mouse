@@ -28,6 +28,8 @@ OpenProcessToken = bind("advapi32", "OpenProcessToken", w.BOOL, HANDLE, DWORD, P
 GetTokenInformation = bind(
     "advapi32", "GetTokenInformation", w.BOOL, HANDLE, DWORD, PTR, DWORD, PTR
 )
+GetSidSubAuthority = bind("advapi32", "GetSidSubAuthority", c.POINTER(DWORD), PTR, DWORD)
+GetSidSubAuthorityCount = bind("advapi32", "GetSidSubAuthorityCount", c.POINTER(c.c_ubyte), PTR)
 ConvertSidToStringSid = bind("advapi32", "ConvertSidToStringSidW", w.BOOL, PTR, PTR)
 LocalFree = bind("kernel32", "LocalFree", PTR, PTR)
 QueryFullProcessImageName = bind(
@@ -161,6 +163,48 @@ def pipe_write(pipe, data):
         raise OSError("Incomplete input pipe write")
 
 
+class SidAndAttributes(c.Structure):
+    _fields_ = [("sid", PTR), ("attributes", DWORD)]
+
+
+class TokenMandatoryLabel(c.Structure):
+    _fields_ = [("label", SidAndAttributes)]
+
+
+_self_privilege = None
+
+
+def token_privilege(token):
+    size = DWORD()
+    GetTokenInformation(token, 25, None, 0, c.byref(size))
+    if size.value < c.sizeof(TokenMandatoryLabel):
+        raise OSError("Invalid token integrity level size")
+    buffer = c.create_string_buffer(size.value)
+    check(GetTokenInformation(token, 25, buffer, size, c.byref(size)))
+    sid = c.cast(buffer, c.POINTER(TokenMandatoryLabel)).contents.label.sid
+    if not sid:
+        raise OSError("Missing integrity SID")
+    count_ptr = GetSidSubAuthorityCount(sid)
+    if not count_ptr or not count_ptr.contents.value:
+        raise OSError("Empty integrity SID")
+    rid_ptr = GetSidSubAuthority(sid, count_ptr.contents.value - 1)
+    if not rid_ptr:
+        raise OSError("Missing integrity RID")
+    ui_access, ui_size = DWORD(), DWORD()
+    check(GetTokenInformation(token, 26, c.byref(ui_access), c.sizeof(ui_access), c.byref(ui_size)))
+    return rid_ptr.contents.value, bool(ui_access.value)
+
+
+def current_process_privilege():
+    global _self_privilege
+    if _self_privilege is None:
+        token = HANDLE()
+        check(OpenProcessToken(GetCurrentProcess(), 8, c.byref(token)))
+        with handle(token.value):
+            _self_privilege = token_privilege(token)
+    return _self_privilege
+
+
 def foreground_elevated():
     """A foreground process that cannot be queried also requires privileged input."""
     pid = DWORD()
@@ -178,6 +222,35 @@ def foreground_elevated():
                         token, 20, c.byref(elevation), c.sizeof(elevation), c.byref(size)
                     )
                 )
-                return bool(elevation.value)
+                if elevation.value:
+                    return True
+                ui_access, ui_size = DWORD(), DWORD()
+                check(
+                    GetTokenInformation(
+                        token, 26, c.byref(ui_access), c.sizeof(ui_access), c.byref(ui_size)
+                    )
+                )
+                return bool(ui_access.value)
+    except OSError:
+        return True
+
+
+def foreground_needs_helper():
+    """Return True when UIPI blocks this process from injecting into the foreground window."""
+    from server.windows.input import requires_privileged_input
+
+    pid = DWORD()
+    GetWindowThreadProcessId(GetForegroundWindow(), c.byref(pid))
+    # Our own windows (e.g. tray context menu) never need the UAC helper on the default desktop.
+    if not pid.value or pid.value == GetCurrentProcessId():
+        return False
+    try:
+        cur_il, cur_ui = current_process_privilege()
+        with handle(OpenProcess(0x1000, False, pid.value)) as process:
+            token = HANDLE()
+            check(OpenProcessToken(process, 8, c.byref(token)))
+            with handle(token.value):
+                tgt_il, tgt_ui = token_privilege(token)
+                return requires_privileged_input(cur_il, cur_ui, tgt_il, tgt_ui)
     except OSError:
         return True

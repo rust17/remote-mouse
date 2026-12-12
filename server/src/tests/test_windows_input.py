@@ -539,3 +539,26 @@ def test_modifier_cleanup_failure_retains_pending_key_ups(monkeypatch, worker):
     assert len(desktop.held) == 1
     desktop.release()
     assert not desktop.held
+
+
+def test_requires_privileged_input_respects_current_process_integrity():
+    medium, high, system = 0x2000, 0x3000, 0x4000
+    assert not support.requires_privileged_input(medium, False, medium, False)
+    assert support.requires_privileged_input(medium, False, high, False)
+    assert support.requires_privileged_input(medium, False, medium, True)
+    assert support.requires_privileged_input(medium, False, system, False)
+    assert not support.requires_privileged_input(high, False, medium, False)
+    assert not support.requires_privileged_input(high, False, high, False)
+    assert support.requires_privileged_input(high, False, high, True)
+    assert support.requires_privileged_input(high, False, system, False)
+
+
+def test_route_prefers_foreground_needs_helper_when_available(monkeypatch, fake_native):
+    monkeypatch.setattr(support.sys, "platform", "win32")
+    fake_native.foreground_elevated.return_value = True
+    fake_native.foreground_needs_helper = Mock(return_value=False)
+    request = Mock()
+    monkeypatch.setattr(support.client, "request", request)
+    assert support.route(support.MOVE, x=10, y=5) is None
+    request.assert_not_called()
+    fake_native.foreground_needs_helper.assert_called_once_with()

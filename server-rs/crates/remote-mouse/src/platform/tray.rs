@@ -133,17 +133,16 @@ mod windows_tray {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-        KillTimer, LoadIconW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
-        TrackPopupMenu, TranslateMessage, HICON, ICONINFO, IDI_APPLICATION, MF_GRAYED, MF_POPUP,
+        KillTimer, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+        SetTimer, TrackPopupMenu, TranslateMessage, HICON, ICONINFO, IDI_APPLICATION, MF_GRAYED,
         MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-        WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+        WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
     };
 
     use crate::config::APP_NAME;
     use crate::metrics::{format_bps, metrics};
-    use crate::platform::windows_input::{change_uac, uac_status};
     use crate::web::embedded::TRAY_ICON_PNG;
-    use crate::{log_info, log_warn};
+    use crate::log_info;
 
     use super::{TrayCallbacks, TrayHandle};
 
@@ -152,8 +151,6 @@ mod windows_tray {
     const RATE_TIMER_ID: usize = 1;
 
     const CMD_TOGGLE_LOG: usize = 1001;
-    const CMD_UAC_ENABLE: usize = 1002;
-    const CMD_UAC_DISABLE: usize = 1003;
     const CMD_RESTART: usize = 1004;
     const CMD_EXIT: usize = 1005;
 
@@ -354,20 +351,9 @@ mod windows_tray {
                 },
             )
         };
-        let uac_label = if uac_status() == "enabled" {
-            "UAC Mouse: Enabled"
-        } else {
-            "UAC Mouse: Unavailable"
-        };
-
         let menu = CreatePopupMenu();
-        let uac_sub = CreatePopupMenu();
-        AppendMenuW(uac_sub, MF_STRING, CMD_UAC_ENABLE, to_wide("Enable / Repair").as_ptr());
-        AppendMenuW(uac_sub, MF_STRING, CMD_UAC_DISABLE, to_wide("Disable").as_ptr());
-
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, to_wide(&addr_text).as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_TOGGLE_LOG, to_wide(log_text).as_ptr());
-        AppendMenuW(menu, MF_POPUP, uac_sub as usize, to_wide(uac_label).as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_RESTART, to_wide("Restart").as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_EXIT, to_wide("Exit").as_ptr());
 
@@ -375,6 +361,7 @@ mod windows_tray {
         GetCursorPos(&mut pt);
         SetForegroundWindow(hwnd);
         TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, ptr::null());
+        PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
     }
 
@@ -461,14 +448,6 @@ mod windows_tray {
                             log_info!("Tray toggled logging to {enabled}");
                             cb(enabled);
                         }
-                    }
-                    CMD_UAC_ENABLE | CMD_UAC_DISABLE => {
-                        let enable = cmd == CMD_UAC_ENABLE;
-                        thread::spawn(move || {
-                            if let Err(err) = change_uac(enable) {
-                                log_warn!("UAC mouse setup failed: {err}");
-                            }
-                        });
                     }
                     CMD_RESTART => {
                         let cb = {
