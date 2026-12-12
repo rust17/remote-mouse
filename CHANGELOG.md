@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+# [v1.2.0] - 2026-12-12
+
+### Changed
+
+- **Server**: Replaced the Python server with a lightweight native Rust server for faster startup, lower memory usage, and smaller downloads across Windows, macOS, and Linux.
+- **Windows**: Enabled UAC input control automatically on startup when installed with the input helper, and removed the separate tray toggle.
+- **macOS**: Releases now target Apple Silicon (`macos-arm64`) Macs only; Intel (`macos-x86_64`) builds have been dropped.
+
+### Fixed
+
+- **Windows**: Fixed scroll wheel sensitivity so the scrolling slider scales smoothly instead of jumping too fast.
+- **Windows**: Fixed right-clicking the tray icon getting locked out when UAC input routing was active.
+- **Connection**: Improved foreground wake/reconnect speed and ensured the browser promptly loads updated web client bundles.
+
 # [v1.1.6] - 2026-12-05
 
 ### Fixed
