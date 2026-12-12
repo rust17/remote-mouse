@@ -127,3 +127,10 @@ The **settings icon** lets you change sensitivity, the side strip’s position, 
 ## For developers
 
 See the [project guide](AGENTS.md) for source setup and tests, and the [packaging guide](packaging/README.md) for building and releasing the app.
+
+## License
+
+Remote Mouse is dual-licensed:
+
+- **Open source:** licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE).
+- **Commercial:** if you want to integrate, bundle, or distribute Remote Mouse in closed-source or commercial products without AGPL-3.0 obligations, please contact [newnash13@gmail.com](mailto:newnash13@gmail.com) for a commercial license.

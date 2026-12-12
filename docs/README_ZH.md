@@ -127,3 +127,10 @@
 ## 开发者入口
 
 源码运行与测试见[项目指南](../AGENTS.md)，自行打包与发布见[打包指南](../packaging/README.md)。
+
+## 许可证
+
+Remote Mouse 采用双重许可：
+
+- **开源使用：**遵循 [GNU Affero General Public License v3.0 (AGPL-3.0)](../LICENSE) 协议。
+- **商业授权：**如需在闭源或商业产品中集成、预装或分发本软件且不受 AGPL-3.0 开源义务限制，请联系 [newnash13@gmail.com](mailto:newnash13@gmail.com) 获取商业授权。
