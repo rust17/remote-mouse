@@ -27,7 +27,7 @@ def git(*args):
 def make_icons(generated):
     from PIL import Image
 
-    with Image.open(ROOT / "server/src/server/assets/tray_icon.png") as source:
+    with Image.open(ROOT / "server-rs/assets/tray_icon.png") as source:
         image = source.convert("RGBA").resize((1024, 1024), Image.Resampling.LANCZOS)
         image.save(generated / "app.icns")
         image.resize((256, 256)).save(
@@ -35,26 +35,16 @@ def make_icons(generated):
         )
 
 
-def make_windows_version(generated, version):
-    numbers = tuple(map(int, version.split("-", 1)[0].split("."))) + (0,)
-    text = f"""VSVersionInfo(
-  ffi=FixedFileInfo(filevers={numbers!r}, prodvers={numbers!r}, mask=0x3f,
-    flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),
-  kids=[StringFileInfo([StringTable('040904B0', [
-    StringStruct('FileDescription', 'Remote Mouse'),
-    StringStruct('FileVersion', {version!r}),
-    StringStruct('ProductName', 'Remote Mouse'),
-    StringStruct('ProductVersion', {version!r}),
-    StringStruct('OriginalFilename', 'RemoteMouse.exe')
-  ])]), VarFileInfo([VarStruct('Translation', [1033, 1200])])]
-)
-"""
-    (generated / "windows-version.txt").write_text(text, encoding="utf-8")
-
-
 def build_rust_binaries(host: str) -> Path:
-    manifest = ROOT / "server-rs/Cargo.toml"
-    cmd = ["cargo", "build", "--release", "--manifest-path", str(manifest), "--bin", "RemoteMouse"]
+    cmd = [
+        "cargo",
+        "build",
+        "--release",
+        "--manifest-path",
+        str(ROOT / "server-rs/Cargo.toml"),
+        "--bin",
+        "RemoteMouse",
+    ]
     if host == "windows":
         cmd.extend(["--bin", "RemoteMouseInput"])
     run(*cmd)
@@ -96,9 +86,7 @@ def assemble_macos_bundle(
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--version", help="MAJOR.MINOR.PATCH[-prerelease]; defaults to a dev version"
-    )
+    parser.add_argument("--version", help="MAJOR.MINOR.PATCH[-prerelease]; defaults to dev version")
     parser.add_argument("--commit", help="Expected full source SHA; defaults to HEAD")
     parser.add_argument(
         "--skip-web", action="store_true", help="Use an already-built web-client/dist"
@@ -106,9 +94,7 @@ def main():
     parser.add_argument("--iscc", help="Path to the Inno Setup compiler (Windows)")
     args = parser.parse_args()
     if sys.version_info[:2] != (3, 13):
-        parser.error(
-            "Run with Python 3.13: uv run --frozen --project server python packaging/build.py"
-        )
+        parser.error("Run with Python 3.13: uv run --project packaging python packaging/build.py")
     host = {"darwin": "macos", "win32": "windows", "linux": "linux"}.get(sys.platform)
     arch = {"arm64": "arm64", "aarch64": "arm64", "amd64": "x86_64", "x86_64": "x86_64"}.get(
         platform.machine().lower()
@@ -116,9 +102,9 @@ def main():
     commit = validate_commit(args.commit or git("rev-parse", "HEAD"))
     if commit != git("rev-parse", "HEAD"):
         parser.error("--commit does not match the checked-out HEAD")
-    project_version = tomllib.loads((ROOT / "server/pyproject.toml").read_text())["project"][
-        "version"
-    ]
+    project_version = tomllib.loads((ROOT / "server-rs/Cargo.toml").read_text())["workspace"][
+        "package"
+    ]["version"]
     version = validate_version(args.version or f"{project_version}-dev.{commit[:12]}")
     names = artifact_names(version, host, arch)
     source_dirty = bool(git("status", "--porcelain"))
@@ -137,15 +123,12 @@ def main():
     output = ROOT / "packaging/out" / f"{host}-{arch}"
     if output.exists():
         shutil.rmtree(output)
-    generated = output / "generated"
-    products = output / "products"
+    generated, products = output / "generated", output / "products"
     generated.mkdir(parents=True)
     products.mkdir()
     make_icons(generated)
-    make_windows_version(generated, version)
     rust_release = build_rust_binaries(host)
-    web_dist = ROOT / "web-client/dist"
-    assets_dir = ROOT / "server/src/server/assets"
+    web_dist, assets_dir = ROOT / "web-client/dist", ROOT / "server-rs/assets"
 
     if host == "macos":
         app = output / "dist/RemoteMouse.app"
@@ -154,20 +137,11 @@ def main():
         )
         stage = output / "dmg"
         stage.mkdir()
-        # ditto preserves the bundle's resource symlinks and executable modes.
         run("ditto", app, stage / app.name)
         (stage / "Applications").symlink_to("/Applications", target_is_directory=True)
         run(
-            "hdiutil",
-            "create",
-            "-volname",
-            "Remote Mouse",
-            "-srcfolder",
-            stage,
-            "-format",
-            "UDZO",
-            "-ov",
-            products / names[0],
+            "hdiutil", "create", "-volname", "Remote Mouse", "-srcfolder", stage,
+            "-format", "UDZO", "-ov", products / names[0],
         )
     elif host == "windows":
         app_dir = output / "dist/RemoteMouse"
@@ -212,6 +186,7 @@ def main():
         shutil.copy2(ROOT / "packaging/RemoteMouse.desktop", app_dir / "RemoteMouse.desktop")
         with tarfile.open(products / names[0], "w:gz") as archive:
             archive.add(app_dir, arcname="RemoteMouse")
+
     manifest = {
         "version": version,
         "commit": commit,

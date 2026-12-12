@@ -4,7 +4,6 @@ on:
   push:
     branches: [master]
     paths:
-      - 'server/**'
       - 'server-rs/**'
       - 'web-client/**'
       - 'packaging/**'

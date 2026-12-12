@@ -1,8 +1,4 @@
-//! Zero-polling native system tray UI.
-//! - Windows: pure Win32 `Shell_NotifyIconW` + hidden message window + on-demand `WM_TIMER`
-//!   (timer only runs while rate overlay is enabled; 0 wakeups/sec when idle).
-//! - macOS: native `NSStatusBar` menu bar icon via minimal Objective-C runtime FFI.
-//! - Headless (`--no-tray` / Linux): blocks on condvar until SIGINT/SIGTERM.
+//! Zero-polling native system tray UI (Windows Win32 / macOS NSStatusBar / Linux headless).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -19,117 +15,70 @@ pub struct TrayCallbacks {
 
 pub struct TrayHandle {
     show_rate: Arc<AtomicBool>,
-    #[cfg(windows)]
-    hwnd: Arc<Mutex<isize>>,
+    #[cfg(windows)] hwnd: Arc<Mutex<isize>>,
     pub(crate) headless_stop: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl TrayHandle {
     pub fn set_show_rate(&self, enabled: bool) {
-        let prev = self.show_rate.swap(enabled, Ordering::SeqCst);
-        if prev == enabled {
-            return;
-        }
+        if self.show_rate.swap(enabled, Ordering::SeqCst) == enabled { return; }
         #[cfg(windows)]
-        {
-            let raw = *self.hwnd.lock().unwrap();
-            if raw != 0 {
-                unsafe {
-                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        raw as windows_sys::Win32::Foundation::HWND,
-                        windows_tray::WM_APP_RATE_TOGGLE,
-                        usize::from(enabled),
-                        0,
-                    );
-                }
-            }
+        if let raw @ 1.. | raw @ ..=-1 = *self.hwnd.lock().unwrap() {
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(raw as _, windows_tray::WM_APP_RATE_TOGGLE, usize::from(enabled), 0); }
         }
         #[cfg(target_os = "macos")]
-        {
-            super::macos_tray::set_show_rate(enabled);
-        }
+        super::macos_tray::set_show_rate(enabled);
     }
 
     #[allow(dead_code)]
     pub fn request_quit(&self) {
         #[cfg(windows)]
-        {
-            let raw = *self.hwnd.lock().unwrap();
-            if raw != 0 {
-                unsafe {
-                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        raw as windows_sys::Win32::Foundation::HWND,
-                        windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE,
-                        0,
-                        0,
-                    );
-                }
-            }
+        if let raw @ 1.. | raw @ ..=-1 = *self.hwnd.lock().unwrap() {
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(raw as _, windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE, 0, 0); }
         }
         #[cfg(target_os = "macos")]
-        {
-            super::macos_tray::request_quit();
-        }
-        let (lock, cvar) = &*self.headless_stop;
-        let mut stopped = lock.lock().unwrap();
-        *stopped = true;
-        cvar.notify_all();
+        super::macos_tray::request_quit();
+        *self.headless_stop.0.lock().unwrap() = true;
+        self.headless_stop.1.notify_all();
     }
 }
 
 pub fn create_tray_handle() -> Arc<TrayHandle> {
     Arc::new(TrayHandle {
         show_rate: Arc::new(AtomicBool::new(false)),
-        #[cfg(windows)]
-        hwnd: Arc::new(Mutex::new(0)),
+        #[cfg(windows)] hwnd: Arc::new(Mutex::new(0)),
         headless_stop: Arc::new((Mutex::new(false), Condvar::new())),
     })
 }
 
 pub fn run_headless(handle: Arc<TrayHandle>, callbacks: TrayCallbacks) {
-    let (lock, cvar) = &*handle.headless_stop;
-    let mut stopped = lock.lock().unwrap();
-    while !*stopped {
-        stopped = cvar.wait(stopped).unwrap();
-    }
+    let mut stopped = handle.headless_stop.0.lock().unwrap();
+    while !*stopped { stopped = handle.headless_stop.1.wait(stopped).unwrap(); }
     (callbacks.on_exit)();
 }
 
 pub fn run_tray(handle: Arc<TrayHandle>, callbacks: TrayCallbacks) {
-    #[cfg(windows)]
-    {
-        windows_tray::run(handle, callbacks);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        super::macos_tray::run(handle, callbacks);
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        run_headless(handle, callbacks);
-    }
+    #[cfg(windows)] { windows_tray::run(handle, callbacks); }
+    #[cfg(target_os = "macos")] { super::macos_tray::run(handle, callbacks); }
+    #[cfg(not(any(windows, target_os = "macos")))] { run_headless(handle, callbacks); }
 }
 
 #[cfg(windows)]
 mod windows_tray {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
     use std::ptr;
     use std::sync::atomic::Ordering;
-    use std::sync::{Arc, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::thread;
 
+    use windows_input_proto::win::to_wide;
     use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
         DrawTextW, SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        DIB_RGB_COLORS, DT_LEFT, DT_NOCLIP, DT_RIGHT, DT_SINGLELINE, DT_TOP, TRANSPARENT,
+        DIB_RGB_COLORS, DT_LEFT, DT_NOCLIP, DT_RIGHT, DT_SINGLELINE, DT_TOP, HDC, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-        NOTIFYICONDATAW,
-    };
+    use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
@@ -139,17 +88,14 @@ mod windows_tray {
         WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
     };
 
-    use crate::config::APP_NAME;
-    use crate::metrics::{format_bps, metrics};
-    use crate::web::embedded::TRAY_ICON_PNG;
+    use crate::config::{format_bps, metrics, APP_NAME};
     use crate::log_info;
-
+    use crate::web::embedded::TRAY_ICON_PNG;
     use super::{TrayCallbacks, TrayHandle};
 
     const WM_TRAY_ICON: u32 = WM_APP + 1;
     pub const WM_APP_RATE_TOGGLE: u32 = WM_APP + 2;
     const RATE_TIMER_ID: usize = 1;
-
     const CMD_TOGGLE_LOG: usize = 1001;
     const CMD_RESTART: usize = 1004;
     const CMD_EXIT: usize = 1005;
@@ -163,200 +109,86 @@ mod windows_tray {
         current_icon: HICON,
         last_rate: Option<(u64, String)>,
     }
-
-    // SAFETY: HICON handles in TrayState are only touched on the tray window thread under the mutex.
     unsafe impl Send for TrayState {}
 
-    static TRAY_STATE: OnceLock<std::sync::Mutex<Option<TrayState>>> = OnceLock::new();
-
-    fn state_cell() -> &'static std::sync::Mutex<Option<TrayState>> {
-        TRAY_STATE.get_or_init(|| std::sync::Mutex::new(None))
-    }
-
-    fn to_wide(s: &str) -> Vec<u16> {
-        OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
+    static TRAY_STATE: OnceLock<Mutex<Option<TrayState>>> = OnceLock::new();
+    fn state_cell() -> &'static Mutex<Option<TrayState>> { TRAY_STATE.get_or_init(|| Mutex::new(None)) }
 
     fn decode_base_png() -> Option<(u32, u32, Vec<u8>)> {
-        let mut decoder = png::Decoder::new(TRAY_ICON_PNG);
-        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
-        let mut reader = decoder.read_info().ok()?;
-        let mut buf = vec![0u8; reader.output_buffer_size()];
-        let info = reader.next_frame(&mut buf).ok()?;
+        let mut dec = png::Decoder::new(TRAY_ICON_PNG);
+        dec.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+        let mut r = dec.read_info().ok()?;
+        let mut buf = vec![0u8; r.output_buffer_size()];
+        let info = r.next_frame(&mut buf).ok()?;
         buf.truncate(info.buffer_size());
         Some((info.width, info.height, buf))
     }
 
-    unsafe fn create_hicon_from_rgba(
-        width: u32,
-        height: u32,
-        rgba: &[u8],
-        overlay: Option<(&str, &str)>,
-    ) -> HICON {
-        let mut bmi: BITMAPINFO = std::mem::zeroed();
-        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        bmi.bmiHeader.biWidth = width as i32;
-        bmi.bmiHeader.biHeight = -(height as i32); // top-down DIB
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
-
-        let mut bits: *mut std::ffi::c_void = ptr::null_mut();
-        let hdc = CreateCompatibleDC(ptr::null_mut());
-        let hbm_color = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
-        if hbm_color.is_null() || bits.is_null() {
-            DeleteDC(hdc);
-            return LoadIconW(ptr::null_mut(), IDI_APPLICATION);
-        }
-
-        // Convert RGBA -> BGRA
-        let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (width * height * 4) as usize);
-        for (src_px, dst_px) in rgba.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-            dst_px[0] = src_px[2];
-            dst_px[1] = src_px[1];
-            dst_px[2] = src_px[0];
-            dst_px[3] = src_px[3];
-        }
-
-        if let Some((pps_text, bps_text)) = overlay {
-            let old_bm = SelectObject(hdc, hbm_color);
-            let font_height = -((height as i32) * 2 / 5).max(12);
-            let font_name = to_wide("Segoe UI");
-            let font = CreateFontW(
-                font_height,
-                0,
-                0,
-                0,
-                700,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                font_name.as_ptr(),
-            );
-            let old_font = SelectObject(hdc, font);
-            SetBkMode(hdc, TRANSPARENT as i32);
-
-            let pad = (height as i32 / 20).max(1);
-            let mut top_rect = RECT {
-                left: pad,
-                top: pad,
-                right: width as i32 - pad,
-                bottom: height as i32,
-            };
-            draw_outlined_text(hdc, pps_text, &mut top_rect, 0x00FF_FFFF, DT_LEFT | DT_TOP);
-
-            let mut bot_rect = RECT {
-                left: pad,
-                top: (height as i32) / 2,
-                right: width as i32 - pad,
-                bottom: height as i32 - pad,
-            };
-            draw_outlined_text(hdc, bps_text, &mut bot_rect, 0x0000_FF00, DT_RIGHT | DT_TOP);
-
-            // Ensure GDI-drawn pixels have opaque alpha.
-            for px in dst.chunks_exact_mut(4) {
-                if (px[0] != 0 || px[1] != 0 || px[2] != 0) && px[3] == 0 {
-                    px[3] = 255;
-                }
-            }
-
-            SelectObject(hdc, old_font);
-            DeleteObject(font);
-            SelectObject(hdc, old_bm);
-        }
-
-        let mask_len = ((width + 7) / 8 * height) as usize;
-        let mask_bits = vec![0u8; mask_len];
-        let hbm_mask = CreateBitmap(width as i32, height as i32, 1, 1, mask_bits.as_ptr().cast());
-
-        let ii = ICONINFO {
-            fIcon: 1,
-            xHotspot: 0,
-            yHotspot: 0,
-            hbmMask: hbm_mask,
-            hbmColor: hbm_color,
-        };
-        let icon = CreateIconIndirect(&ii);
-        DeleteObject(hbm_mask);
-        DeleteObject(hbm_color);
-        DeleteDC(hdc);
-        if icon.is_null() {
-            LoadIconW(ptr::null_mut(), IDI_APPLICATION)
-        } else {
-            icon
-        }
-    }
-
-    unsafe fn draw_outlined_text(
-        hdc: windows_sys::Win32::Graphics::Gdi::HDC,
-        text: &str,
-        rect: &mut RECT,
-        color: COLORREF,
-        flags: u32,
-    ) {
+    unsafe fn draw_outlined_text(hdc: HDC, text: &str, rect: &mut RECT, color: COLORREF, flags: u32) {
         let wide = to_wide(text);
         let len = (wide.len() - 1) as i32;
-        SetTextColor(hdc, 0x0000_0000);
+        SetTextColor(hdc, 0);
         for dx in -1..=1 {
             for dy in -1..=1 {
-                if dx == 0 && dy == 0 {
-                    continue;
+                if dx != 0 || dy != 0 {
+                    let mut r = RECT { left: rect.left + dx, top: rect.top + dy, right: rect.right + dx, bottom: rect.bottom + dy };
+                    DrawTextW(hdc, wide.as_ptr(), len, &mut r, flags | DT_SINGLELINE | DT_NOCLIP);
                 }
-                let mut r = RECT {
-                    left: rect.left + dx,
-                    top: rect.top + dy,
-                    right: rect.right + dx,
-                    bottom: rect.bottom + dy,
-                };
-                DrawTextW(hdc, wide.as_ptr(), len, &mut r, flags | DT_SINGLELINE | DT_NOCLIP);
             }
         }
         SetTextColor(hdc, color);
         DrawTextW(hdc, wide.as_ptr(), len, rect, flags | DT_SINGLELINE | DT_NOCLIP);
     }
 
-    unsafe fn update_notify_icon(hwnd: HWND, icon: HICON, action: u32) {
+    unsafe fn create_hicon(w: u32, h: u32, rgba: &[u8], overlay: Option<(&str, &str)>) -> HICON {
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader = BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w as i32, biHeight: -(h as i32), biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..std::mem::zeroed() };
+        let mut bits = ptr::null_mut();
+        let hdc = CreateCompatibleDC(ptr::null_mut());
+        let hbm_color = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+        if hbm_color.is_null() || bits.is_null() { DeleteDC(hdc); return LoadIconW(ptr::null_mut(), IDI_APPLICATION); }
+
+        let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+        for (s, d) in rgba.chunks_exact(4).zip(dst.chunks_exact_mut(4)) { d.copy_from_slice(&[s[2], s[1], s[0], s[3]]); }
+
+        if let Some((pps, bps)) = overlay {
+            let old_bm = SelectObject(hdc, hbm_color);
+            let font = CreateFontW(-((h as i32) * 2 / 5).max(12), 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, to_wide("Segoe UI").as_ptr());
+            let old_font = SelectObject(hdc, font);
+            SetBkMode(hdc, TRANSPARENT as i32);
+            let pad = (h as i32 / 20).max(1);
+            draw_outlined_text(hdc, pps, &mut RECT { left: pad, top: pad, right: w as i32 - pad, bottom: h as i32 }, 0x00FF_FFFF, DT_LEFT | DT_TOP);
+            draw_outlined_text(hdc, bps, &mut RECT { left: pad, top: h as i32 / 2, right: w as i32 - pad, bottom: h as i32 - pad }, 0x0000_FF00, DT_RIGHT | DT_TOP);
+            for px in dst.chunks_exact_mut(4) { if (px[0] | px[1] | px[2]) != 0 && px[3] == 0 { px[3] = 255; } }
+            SelectObject(hdc, old_font); DeleteObject(font); SelectObject(hdc, old_bm);
+        }
+
+        let mask = vec![0u8; ((w + 7) / 8 * h) as usize];
+        let hbm_mask = CreateBitmap(w as i32, h as i32, 1, 1, mask.as_ptr().cast());
+        let icon = CreateIconIndirect(&ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: hbm_mask, hbmColor: hbm_color });
+        DeleteObject(hbm_mask); DeleteObject(hbm_color); DeleteDC(hdc);
+        if icon.is_null() { LoadIconW(ptr::null_mut(), IDI_APPLICATION) } else { icon }
+    }
+
+    unsafe fn update_icon(hwnd: HWND, icon: HICON, action: u32) {
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = hwnd;
-        nid.uID = 1;
-        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        nid.uCallbackMessage = WM_TRAY_ICON;
-        nid.hIcon = icon;
-        let tip = to_wide(APP_NAME);
-        for (dst, &src) in nid.szTip.iter_mut().zip(tip.iter()) {
-            *dst = src;
-        }
+        nid.hWnd = hwnd; nid.uID = 1; nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAY_ICON; nid.hIcon = icon;
+        for (d, &s) in nid.szTip.iter_mut().zip(to_wide(APP_NAME).iter()) { *d = s; }
         Shell_NotifyIconW(action, &nid);
     }
 
-    unsafe fn show_context_menu(hwnd: HWND) {
-        let (addr_text, log_text) = {
-            let guard = state_cell().lock().unwrap();
-            let Some(ref st) = *guard else { return };
-            (
-                format!("Address: http://{}:{}", st.callbacks.ip_address, st.callbacks.port),
-                if st.logging_enabled {
-                    "Disable Logs"
-                } else {
-                    "Enable Logs"
-                },
-            )
-        };
+    unsafe fn show_menu(hwnd: HWND) {
+        let Some((addr, log_txt)) = state_cell().lock().unwrap().as_ref().map(|st| (
+            format!("Address: http://{}:{}", st.callbacks.ip_address, st.callbacks.port),
+            if st.logging_enabled { "Disable Logs" } else { "Enable Logs" },
+        )) else { return };
         let menu = CreatePopupMenu();
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, to_wide(&addr_text).as_ptr());
-        AppendMenuW(menu, MF_STRING, CMD_TOGGLE_LOG, to_wide(log_text).as_ptr());
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, to_wide(&addr).as_ptr());
+        AppendMenuW(menu, MF_STRING, CMD_TOGGLE_LOG, to_wide(log_txt).as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_RESTART, to_wide("Restart").as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_EXIT, to_wide("Exit").as_ptr());
-
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         SetForegroundWindow(hwnd);
@@ -365,132 +197,65 @@ mod windows_tray {
         DestroyMenu(menu);
     }
 
-    unsafe extern "system" fn wnd_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
+    unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match msg {
-            WM_TRAY_ICON => {
-                if (lparam as u32) == WM_RBUTTONUP {
-                    show_context_menu(hwnd);
-                }
-                0
-            }
+            WM_TRAY_ICON => { if (lparam as u32) == WM_RBUTTONUP { show_menu(hwnd); } 0 }
             WM_APP_RATE_TOGGLE => {
-                let enabled = wparam != 0;
-                if enabled {
-                    let mut guard = state_cell().lock().unwrap();
-                    if let Some(ref mut st) = *guard {
-                        if st.base_rgba.is_none() {
-                            st.base_rgba = decode_base_png();
-                        }
-                    }
+                if wparam != 0 {
+                    if let Some(st) = state_cell().lock().unwrap().as_mut() { if st.base_rgba.is_none() { st.base_rgba = decode_base_png(); } }
                     SetTimer(hwnd, RATE_TIMER_ID, 1000, None);
                 } else {
                     KillTimer(hwnd, RATE_TIMER_ID);
-                    let mut guard = state_cell().lock().unwrap();
-                    if let Some(ref mut st) = *guard {
-                        st.last_rate = None;
-                        st.base_rgba = None;
-                        if st.current_icon != st.base_icon {
-                            DestroyIcon(st.current_icon);
-                            st.current_icon = st.base_icon;
-                            update_notify_icon(hwnd, st.base_icon, NIM_MODIFY);
-                        }
+                    if let Some(st) = state_cell().lock().unwrap().as_mut() {
+                        st.last_rate = None; st.base_rgba = None;
+                        if st.current_icon != st.base_icon { DestroyIcon(st.current_icon); st.current_icon = st.base_icon; update_icon(hwnd, st.base_icon, NIM_MODIFY); }
                     }
                 }
                 0
             }
-            WM_TIMER => {
-                if wparam == RATE_TIMER_ID {
-                    let mut guard = state_cell().lock().unwrap();
-                    if let Some(ref mut st) = *guard {
-                        if st.handle.show_rate.load(Ordering::Relaxed) {
-                            let (pps, bps) = metrics().get_current();
-                            let bps_str = format_bps(bps);
-                            let current = (pps, bps_str.clone());
-                            if st.last_rate.as_ref() != Some(&current) {
-                                st.last_rate = Some(current);
-                                if let Some((w, h, ref rgba)) = st.base_rgba {
-                                    let pps_str = pps.to_string();
-                                    let next_icon = create_hicon_from_rgba(
-                                        w,
-                                        h,
-                                        rgba,
-                                        Some((&pps_str, &bps_str)),
-                                    );
-                                    if st.current_icon != st.base_icon {
-                                        DestroyIcon(st.current_icon);
-                                    }
-                                    st.current_icon = next_icon;
-                                    update_notify_icon(hwnd, next_icon, NIM_MODIFY);
-                                }
-                            }
+            WM_TIMER if wparam == RATE_TIMER_ID => {
+                if let Some(st) = state_cell().lock().unwrap().as_mut().filter(|s| s.handle.show_rate.load(Ordering::Relaxed)) {
+                    let (pps, bps) = metrics().get_current();
+                    let bps_s = format_bps(bps);
+                    let cur = (pps, bps_s.clone());
+                    if st.last_rate.as_ref() != Some(&cur) {
+                        st.last_rate = Some(cur);
+                        if let Some((w, h, ref rgba)) = st.base_rgba {
+                            let next = create_hicon(w, h, rgba, Some((&pps.to_string(), &bps_s)));
+                            if st.current_icon != st.base_icon { DestroyIcon(st.current_icon); }
+                            st.current_icon = next;
+                            update_icon(hwnd, next, NIM_MODIFY);
                         }
                     }
                 }
                 0
             }
             WM_COMMAND => {
-                let cmd = wparam & 0xFFFF;
-                match cmd {
+                match wparam & 0xFFFF {
                     CMD_TOGGLE_LOG => {
-                        let cb_and_state = {
-                            let mut guard = state_cell().lock().unwrap();
-                            guard.as_mut().map(|st| {
-                                st.logging_enabled = !st.logging_enabled;
-                                (Arc::clone(&st.callbacks.on_toggle_logging), st.logging_enabled)
-                            })
-                        };
-                        if let Some((cb, enabled)) = cb_and_state {
-                            log_info!("Tray toggled logging to {enabled}");
-                            cb(enabled);
-                        }
+                        let act = state_cell().lock().unwrap().as_mut().map(|st| { st.logging_enabled = !st.logging_enabled; (Arc::clone(&st.callbacks.on_toggle_logging), st.logging_enabled) });
+                        if let Some((cb, on)) = act { log_info!("Tray toggled logging to {on}"); cb(on); }
                     }
-                    CMD_RESTART => {
-                        let cb = {
-                            let guard = state_cell().lock().unwrap();
-                            guard.as_ref().map(|st| Arc::clone(&st.callbacks.on_restart))
-                        };
-                        if let Some(cb) = cb {
-                            log_info!("Restart requested from tray icon");
-                            thread::spawn(move || cb());
-                        }
-                    }
-                    CMD_EXIT => {
-                        DestroyWindow(hwnd);
-                    }
+                    CMD_RESTART => if let Some(cb) = state_cell().lock().unwrap().as_ref().map(|st| Arc::clone(&st.callbacks.on_restart)) {
+                        log_info!("Restart requested from tray icon");
+                        thread::spawn(move || cb());
+                    },
+                    CMD_EXIT => { DestroyWindow(hwnd); }
                     _ => {}
                 }
                 0
             }
-            WM_CLOSE => {
-                DestroyWindow(hwnd);
-                0
-            }
+            WM_CLOSE => { DestroyWindow(hwnd); 0 }
             WM_DESTROY => {
                 KillTimer(hwnd, RATE_TIMER_ID);
                 let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-                nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-                nid.hWnd = hwnd;
-                nid.uID = 1;
+                nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32; nid.hWnd = hwnd; nid.uID = 1;
                 Shell_NotifyIconW(NIM_DELETE, &nid);
-
-                let exit_cb = {
-                    let mut guard = state_cell().lock().unwrap();
-                    guard.take().map(|st| {
-                        if st.current_icon != st.base_icon {
-                            DestroyIcon(st.current_icon);
-                        }
-                        DestroyIcon(st.base_icon);
-                        st.callbacks.on_exit
-                    })
-                };
-                if let Some(cb) = exit_cb {
-                    cb();
-                }
+                if let Some(cb) = state_cell().lock().unwrap().take().map(|st| {
+                    if st.current_icon != st.base_icon { DestroyIcon(st.current_icon); }
+                    DestroyIcon(st.base_icon);
+                    st.callbacks.on_exit
+                }) { cb(); }
                 PostQuitMessage(0);
                 0
             }
@@ -500,65 +265,19 @@ mod windows_tray {
 
     pub fn run(handle: Arc<TrayHandle>, callbacks: TrayCallbacks) {
         unsafe {
-            let hinstance = GetModuleHandleW(ptr::null());
-            let class_name = to_wide("RemoteMouseTrayWindow");
-            let wc = WNDCLASSW {
-                style: 0,
-                lpfnWndProc: Some(wnd_proc),
-                cbClsExtra: 0,
-                cbWndExtra: 0,
-                hInstance: hinstance,
-                hIcon: ptr::null_mut(),
-                hCursor: ptr::null_mut(),
-                hbrBackground: ptr::null_mut(),
-                lpszMenuName: ptr::null(),
-                lpszClassName: class_name.as_ptr(),
-            };
-            RegisterClassW(&wc);
-
-            let hwnd = CreateWindowExW(
-                0,
-                class_name.as_ptr(),
-                to_wide(APP_NAME).as_ptr(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                hinstance,
-                ptr::null(),
-            );
-            if hwnd.is_null() {
-                super::run_headless(handle, callbacks);
-                return;
-            }
+            let hinst = GetModuleHandleW(ptr::null());
+            let cls = to_wide("RemoteMouseTrayWindow");
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(wnd_proc), hInstance: hinst, lpszClassName: cls.as_ptr(), ..std::mem::zeroed() });
+            let hwnd = CreateWindowExW(0, cls.as_ptr(), to_wide(APP_NAME).as_ptr(), 0, 0, 0, 0, 0, ptr::null_mut(), ptr::null_mut(), hinst, ptr::null());
+            if hwnd.is_null() { super::run_headless(handle, callbacks); return; }
             *handle.hwnd.lock().unwrap() = hwnd as isize;
-
-            let base_icon = match decode_base_png() {
-                Some((w, h, ref rgba)) => create_hicon_from_rgba(w, h, rgba, None),
-                None => LoadIconW(ptr::null_mut(), IDI_APPLICATION),
-            };
+            let base_icon = decode_base_png().map(|(w, h, ref r)| create_hicon(w, h, r, None)).unwrap_or_else(|| LoadIconW(ptr::null_mut(), IDI_APPLICATION));
             let logging_enabled = callbacks.initial_logging;
-            *state_cell().lock().unwrap() = Some(TrayState {
-                handle,
-                callbacks,
-                logging_enabled,
-                base_rgba: None,
-                base_icon,
-                current_icon: base_icon,
-                last_rate: None,
-            });
-
-            update_notify_icon(hwnd, base_icon, NIM_ADD);
+            *state_cell().lock().unwrap() = Some(TrayState { handle, callbacks, logging_enabled, base_rgba: None, base_icon, current_icon: base_icon, last_rate: None });
+            update_icon(hwnd, base_icon, NIM_ADD);
             log_info!("Application minimized to tray.");
-
             let mut msg: MSG = std::mem::zeroed();
-            while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+            while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 { TranslateMessage(&msg); DispatchMessageW(&msg); }
         }
     }
 }

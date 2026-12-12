@@ -41,7 +41,7 @@ jobs:
         with:
           python-version: '3.13'
           enable-cache: true
-          cache-dependency-glob: server/uv.lock
+          cache-dependency-glob: packaging/pyproject.toml
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -68,35 +68,28 @@ jobs:
           args=(--commit "$SOURCE_SHA")
           if [[ -n "$BUILD_VERSION" ]]; then args+=(--version "$BUILD_VERSION"); fi
           if [[ "$BUILD_PLATFORM" == linux ]]; then
-            xvfb-run -a uv run --frozen --project server python packaging/build.py "${args[@]}"
+            xvfb-run -a uv run --project packaging python packaging/build.py "${args[@]}"
           else
-            uv run --frozen --project server python packaging/build.py "${args[@]}"
+            uv run --project packaging python packaging/build.py "${args[@]}"
           fi
       - name: Test web client
         working-directory: web-client
         run: npm run test -- --run
       - name: Test native Rust server
         run: cargo test --workspace --manifest-path server-rs/Cargo.toml
-      - name: Test server and packaging
-        env:
-          BUILD_PLATFORM: ${{ inputs.platform }}
+      - name: Test and lint packaging
         run: |
-          if [[ "$BUILD_PLATFORM" == linux ]]; then
-            PYSTRAY_BACKEND=xorg xvfb-run -a uv run --frozen --project server pytest server/src/tests packaging/tests
-          else
-            uv run --frozen --project server pytest server/src/tests packaging/tests
-          fi
-      - name: Check packaging and changed server files
-        run: uv run --frozen --project server ruff check --config server/pyproject.toml packaging server/src/server/windows server/src/tests/test_windows_input.py server/src/server/main.py server/src/server/services/manager.py server/src/tests/test_main.py server/src/server/core/protocol.py server/src/server/services/audio.py server/src/server/services/media.py server/src/server/services/mouse.py server/src/server/services/web.py server/src/tests/test_protocol.py server/src/tests/test_media.py server/src/tests/test_mouse.py server/src/tests/test_audio.py server/src/server/config.py server/src/server/services/mdns.py server/src/tests/test_config.py server/src/tests/test_web_service.py server/src/tests/test_mdns.py server/src/tests/test_connection.py
+          uv run --project packaging pytest packaging/tests
+          uv run --project packaging ruff check --config packaging/pyproject.toml packaging
       - name: Validate shipped artifacts
         env:
           BUILD_PLATFORM: ${{ inputs.platform }}
           PRODUCTS: packaging/out/${{ inputs.platform }}-${{ inputs.arch }}/products
         run: |
           if [[ "$BUILD_PLATFORM" == linux ]]; then
-            PYSTRAY_BACKEND=xorg xvfb-run -a uv run --frozen --project server python packaging/smoke.py --products "$PRODUCTS"
+            xvfb-run -a uv run --project packaging python packaging/smoke.py --products "$PRODUCTS"
           else
-            uv run --frozen --project server python packaging/smoke.py --products "$PRODUCTS"
+            uv run --project packaging python packaging/smoke.py --products "$PRODUCTS"
           fi
       - uses: actions/upload-artifact@v4
         with:

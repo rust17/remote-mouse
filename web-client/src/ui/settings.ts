@@ -3,203 +3,70 @@ import { i18n } from '../core/i18n';
 import { installDebugToggle } from './debug';
 
 export class SettingsManager {
-    private modal: HTMLElement;
-    private openBtn: HTMLElement;
-    private closeBtn: HTMLElement;
-    private sensitivitySlider: HTMLInputElement;
-    private sensitivityLabel: HTMLElement;
-    private scrollSensitivitySlider: HTMLInputElement;
-    private scrollSensitivityLabel: HTMLElement;
-    private themeToggle: HTMLInputElement;
-    private scrollPosToggle: HTMLInputElement;
-    private rateMonitorToggle: HTMLInputElement;
-    private langSelect: HTMLSelectElement;
-
-    private onSensitivityChange: (val: number) => void;
-    private onScrollSensitivityChange: (val: number) => void;
-    private onRateMonitorChange: (enabled: boolean) => void;
-    private lifecycle: { onOpen?: () => void; onClose?: () => void };
-
     constructor(
-        modal: HTMLElement,
-        openBtn: HTMLElement,
-        closeBtn: HTMLElement,
-        slider: HTMLInputElement,
-        label: HTMLElement,
-        scrollSlider: HTMLInputElement,
-        scrollLabel: HTMLElement,
-        themeToggle: HTMLInputElement,
-        scrollPosToggle: HTMLInputElement,
-        rateMonitorToggle: HTMLInputElement,
-        langSelect: HTMLSelectElement,
+        modal: HTMLElement, openBtn: HTMLElement, closeBtn: HTMLElement,
+        slider: HTMLInputElement, label: HTMLElement,
+        scrollSlider: HTMLInputElement, scrollLabel: HTMLElement,
+        themeToggle: HTMLInputElement, scrollPosToggle: HTMLInputElement,
+        rateMonitorToggle: HTMLInputElement, langSelect: HTMLSelectElement,
         onSensitivityChange: (val: number) => void,
         onScrollSensitivityChange: (val: number) => void,
         onRateMonitorChange: (enabled: boolean) => void,
         lifecycle: { onOpen?: () => void; onClose?: () => void } = {}
     ) {
-        this.modal = modal;
-        this.openBtn = openBtn;
-        this.closeBtn = closeBtn;
-        this.sensitivitySlider = slider;
-        this.sensitivityLabel = label;
-        this.scrollSensitivitySlider = scrollSlider;
-        this.scrollSensitivityLabel = scrollLabel;
-        this.themeToggle = themeToggle;
-        this.scrollPosToggle = scrollPosToggle;
-        this.rateMonitorToggle = rateMonitorToggle;
-        this.langSelect = langSelect;
-        this.onSensitivityChange = onSensitivityChange;
-        this.onScrollSensitivityChange = onScrollSensitivityChange;
-        this.onRateMonitorChange = onRateMonitorChange;
-        this.lifecycle = lifecycle;
+        const bindSlider = (el: HTMLInputElement, out: HTMLElement, key: string, cb: (v: number) => void) => {
+            const saved = readPreference(key);
+            if (saved) { el.value = saved; out.textContent = saved; cb(parseFloat(saved)); }
+            el.addEventListener('input', () => { out.textContent = el.value; cb(parseFloat(el.value)); });
+            el.addEventListener('change', () => writePreference(key, el.value));
+        };
+        const bindToggle = (el: HTMLInputElement, key: string, onVal: string, offVal: string, apply: (on: boolean) => void) => {
+            if (readPreference(key) === onVal) { el.checked = true; apply(true); }
+            el.addEventListener('change', () => { apply(el.checked); writePreference(key, el.checked ? onVal : offVal); });
+        };
 
-        this.init();
-    }
-
-    private init() {
-        // Load saved language
-        const savedLang = i18n.getLanguage();
-        this.langSelect.value = savedLang;
+        langSelect.value = i18n.getLanguage();
         i18n.updateDOM();
-        installDebugToggle(this.modal.querySelector<HTMLInputElement>('#debug-toggle')!);
+        installDebugToggle(modal.querySelector<HTMLInputElement>('#debug-toggle')!);
 
-        // Load saved sensitivity
-        const saved = readPreference('remote-mouse-sensitivity');
-        if (saved) {
-            const val = parseFloat(saved);
-            this.sensitivitySlider.value = saved;
-            this.sensitivityLabel.textContent = saved;
-            this.onSensitivityChange(val);
-        }
+        bindSlider(slider, label, 'remote-mouse-sensitivity', onSensitivityChange);
+        bindSlider(scrollSlider, scrollLabel, 'remote-mouse-scroll-sensitivity', onScrollSensitivityChange);
+        bindToggle(themeToggle, 'remote-mouse-theme', 'light', 'dark', on => {
+            document.body.classList.toggle('light-mode', on);
+            document.documentElement.classList.toggle('light-mode', on);
+        });
+        bindToggle(scrollPosToggle, 'remote-mouse-scroll-pos', 'right', 'left', on => document.body.classList.toggle('scroll-right', on));
+        bindToggle(rateMonitorToggle, 'remote-mouse-rate-monitor', 'true', 'false', onRateMonitorChange);
+        langSelect.addEventListener('change', () => i18n.setLanguage(langSelect.value as 'zh' | 'en'));
 
-        // Load saved scroll sensitivity
-        const savedScroll = readPreference('remote-mouse-scroll-sensitivity');
-        if (savedScroll) {
-            const val = parseFloat(savedScroll);
-            this.scrollSensitivitySlider.value = savedScroll;
-            this.scrollSensitivityLabel.textContent = savedScroll;
-            this.onScrollSensitivityChange(val);
-        }
-
-        // Load saved theme
-        const savedTheme = readPreference('remote-mouse-theme');
-        if (savedTheme === 'light') {
-            document.body.classList.add('light-mode');
-            document.documentElement.classList.add('light-mode');
-            this.themeToggle.checked = true;
-        }
-
-        // Load saved scroll position
-        const savedScrollPos = readPreference('remote-mouse-scroll-pos');
-        if (savedScrollPos === 'right') {
-            document.body.classList.add('scroll-right');
-            this.scrollPosToggle.checked = true;
-        }
-
-        // Load saved rate monitor
-        const savedRateMonitor = readPreference('remote-mouse-rate-monitor');
-        if (savedRateMonitor === 'true') {
-            this.rateMonitorToggle.checked = true;
-            this.onRateMonitorChange(true);
-        }
-
-        // Events
-        let restoreTriggerFocus = true;
-        const pointerInteraction = () => { restoreTriggerFocus = false; };
-        // The parent also receives taps on the iOS haptic switch wrapping the button.
-        this.openBtn.parentElement?.addEventListener('pointerdown', pointerInteraction, true);
-        this.modal.addEventListener('pointerdown', pointerInteraction, true);
-        this.openBtn.addEventListener('keydown', () => { restoreTriggerFocus = true; });
-
-        this.openBtn.addEventListener('click', () => {
-            this.lifecycle.onOpen?.();
-            this.modal.classList.remove('hidden');
-            this.closeBtn.focus({ preventScroll: true });
+        let restoreFocus = true;
+        const onPointer = () => { restoreFocus = false; };
+        openBtn.parentElement?.addEventListener('pointerdown', onPointer, true);
+        modal.addEventListener('pointerdown', onPointer, true);
+        openBtn.addEventListener('keydown', () => { restoreFocus = true; });
+        openBtn.addEventListener('click', () => {
+            lifecycle.onOpen?.();
+            modal.classList.remove('hidden');
+            closeBtn.focus({ preventScroll: true });
         });
 
         const close = () => {
-            this.modal.classList.add('hidden');
-            if (restoreTriggerFocus) {
-                this.openBtn.focus({ preventScroll: true });
-            } else {
-                const active = document.activeElement;
-                if (active instanceof HTMLElement && this.modal.contains(active)) active.blur();
-            }
-            this.lifecycle.onClose?.();
+            modal.classList.add('hidden');
+            if (restoreFocus) openBtn.focus({ preventScroll: true });
+            else if (document.activeElement instanceof HTMLElement && modal.contains(document.activeElement)) document.activeElement.blur();
+            lifecycle.onClose?.();
         };
-        this.closeBtn.addEventListener('click', close);
-
-        this.modal.addEventListener('click', (e) => {
-            if (e.target === this.modal) {
-                close();
-            }
-        });
-        this.modal.addEventListener('keydown', e => {
-            restoreTriggerFocus = true;
+        closeBtn.addEventListener('click', close);
+        modal.addEventListener('click', e => { if (e.target === modal) close(); });
+        modal.addEventListener('keydown', e => {
+            restoreFocus = true;
             if (e.key === 'Escape') { e.preventDefault(); close(); }
             if (e.key === 'Tab') {
-                const focusable = Array.from(this.modal.querySelectorAll<HTMLElement>(
-                    'button:not(:disabled), input, select'
-                )).filter(el => !el.classList.contains('native-haptic-switch') && el.tabIndex >= 0);
-                const first = focusable[0], last = focusable[focusable.length - 1];
-                if (e.shiftKey && document.activeElement === first) {
-                    e.preventDefault(); last?.focus();
-                } else if (!e.shiftKey && document.activeElement === last) {
-                    e.preventDefault(); first?.focus();
-                }
+                const items = Array.from(modal.querySelectorAll<HTMLElement>('button:not(:disabled), input, select'))
+                    .filter(el => !el.classList.contains('native-haptic-switch') && el.tabIndex >= 0);
+                if (e.shiftKey && document.activeElement === items[0]) { e.preventDefault(); items.at(-1)?.focus(); }
+                else if (!e.shiftKey && document.activeElement === items.at(-1)) { e.preventDefault(); items[0]?.focus(); }
             }
-        });
-
-        this.sensitivitySlider.addEventListener('input', () => {
-            const val = this.sensitivitySlider.value;
-            this.sensitivityLabel.textContent = val;
-            this.onSensitivityChange(parseFloat(val));
-        });
-
-        this.sensitivitySlider.addEventListener('change', () => {
-            writePreference('remote-mouse-sensitivity', this.sensitivitySlider.value);
-        });
-
-        this.scrollSensitivitySlider.addEventListener('input', () => {
-            const val = this.scrollSensitivitySlider.value;
-            this.scrollSensitivityLabel.textContent = val;
-            this.onScrollSensitivityChange(parseFloat(val));
-        });
-
-        this.scrollSensitivitySlider.addEventListener('change', () => {
-            writePreference('remote-mouse-scroll-sensitivity', this.scrollSensitivitySlider.value);
-        });
-
-        this.themeToggle.addEventListener('change', () => {
-            if (this.themeToggle.checked) {
-                document.body.classList.add('light-mode');
-                document.documentElement.classList.add('light-mode');
-                writePreference('remote-mouse-theme', 'light');
-            } else {
-                document.body.classList.remove('light-mode');
-                document.documentElement.classList.remove('light-mode');
-                writePreference('remote-mouse-theme', 'dark');
-            }
-        });
-
-        this.scrollPosToggle.addEventListener('change', () => {
-            if (this.scrollPosToggle.checked) {
-                document.body.classList.add('scroll-right');
-                writePreference('remote-mouse-scroll-pos', 'right');
-            } else {
-                document.body.classList.remove('scroll-right');
-                writePreference('remote-mouse-scroll-pos', 'left');
-            }
-        });
-
-        this.rateMonitorToggle.addEventListener('change', () => {
-            const enabled = this.rateMonitorToggle.checked;
-            writePreference('remote-mouse-rate-monitor', enabled.toString());
-            this.onRateMonitorChange(enabled);
-        });
-
-        this.langSelect.addEventListener('change', () => {
-            i18n.setLanguage(this.langSelect.value as 'zh' | 'en');
         });
     }
 }

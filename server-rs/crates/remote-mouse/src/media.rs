@@ -1,5 +1,4 @@
 //! Ordered serial input worker and independent serial system audio worker.
-//! Both workers block on `mpsc::channel` with zero idle polling.
 
 use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Sender};
@@ -8,32 +7,16 @@ use std::thread::{self, JoinHandle};
 
 use crate::platform::audio::{AudioBackend, AudioError, AudioState};
 use crate::platform::input::InputBackend;
-use crate::protocol::{
-    decode_input_packet, InputPacket, MediaAction, MediaResultJson, MediaSnapshotJson,
-    MediaStateJson,
-};
+use crate::protocol::{decode_input_packet, InputPacket, MediaAction, MediaResultJson, MediaSnapshotJson, MediaStateJson};
 use crate::{log_error, log_warn};
 
 pub type OwnerId = u64;
 
 enum InputJob {
-    Execute {
-        owner: OwnerId,
-        data: Vec<u8>,
-        reply: Sender<bool>,
-    },
-    Capabilities {
-        reprobe: bool,
-        reply: Sender<BTreeMap<MediaAction, String>>,
-    },
-    Media {
-        action: MediaAction,
-        reply: Sender<Option<String>>,
-    },
-    Disconnect {
-        owner: OwnerId,
-        reply: Sender<()>,
-    },
+    Execute { owner: OwnerId, data: Vec<u8>, reply: Sender<bool> },
+    Capabilities { reprobe: bool, reply: Sender<BTreeMap<MediaAction, String>> },
+    Media { action: MediaAction, reply: Sender<Option<String>> },
+    Disconnect { owner: OwnerId, reply: Sender<()> },
     Shutdown,
 }
 
@@ -45,87 +28,44 @@ pub struct AudioObservation {
 }
 
 enum AudioJob {
-    Observe {
-        reprobe: bool,
-        reply: Sender<AudioObservation>,
-    },
-    Media {
-        action: MediaAction,
-        reply: Sender<(Option<String>, AudioObservation)>,
-    },
+    Observe { reprobe: bool, reply: Sender<AudioObservation> },
+    Media { action: MediaAction, reply: Sender<(Option<String>, AudioObservation)> },
     Shutdown,
 }
 
-struct InputWorkerState {
+struct InputWorker {
     backend: Box<dyn InputBackend>,
     drag_owner: Option<OwnerId>,
-    failed_actions: BTreeMap<MediaAction, String>,
+    failed: BTreeMap<MediaAction, String>,
 }
 
-impl InputWorkerState {
-    fn new(backend: Box<dyn InputBackend>) -> Self {
-        Self {
-            backend,
-            drag_owner: None,
-            failed_actions: BTreeMap::new(),
-        }
-    }
-
+impl InputWorker {
     fn capabilities(&mut self, reprobe: bool) -> BTreeMap<MediaAction, String> {
-        if reprobe {
-            self.failed_actions.clear();
-        }
-        let mut errors = if let Some(err) = self.backend.probe_unavailable() {
-            MediaAction::INPUT_ACTIONS
-                .into_iter()
-                .map(|a| (a, err.to_string()))
-                .collect()
-        } else {
-            self.failed_actions.clone()
+        if reprobe { self.failed.clear(); }
+        let mut errors = match self.backend.probe_unavailable() {
+            Some(err) => MediaAction::INPUT_ACTIONS.into_iter().map(|a| (a, err.to_string())).collect(),
+            None => self.failed.clone(),
         };
-        if self.drag_owner.is_some() {
-            errors.insert(MediaAction::Fullscreen, "drag_busy".to_string());
-        }
+        if self.drag_owner.is_some() { errors.insert(MediaAction::Fullscreen, "drag_busy".into()); }
         errors
     }
 
     fn execute(&mut self, owner: OwnerId, data: &[u8]) -> bool {
-        let Some(packet) = decode_input_packet(data) else {
-            return false;
-        };
-        match packet {
-            InputPacket::Drag { pressed } => {
-                if pressed {
-                    if let Some(current) = self.drag_owner {
-                        return current == owner;
-                    }
-                    // Retain ownership even if mouseDown partially succeeds or fails.
-                    self.drag_owner = Some(owner);
-                    self.backend.execute(InputPacket::Drag { pressed: true })
-                } else if self.drag_owner == Some(owner) {
-                    self.release(owner)
-                } else {
-                    false
-                }
-            }
-            InputPacket::Click { .. } | InputPacket::Scroll { .. }
-                if self.drag_owner.is_some() =>
-            {
-                false
-            }
-            InputPacket::Move { .. }
-                if self.drag_owner.is_some() && self.drag_owner != Some(owner) =>
-            {
-                false
-            }
+        let Some(pkt) = decode_input_packet(data) else { return false };
+        match pkt {
+            InputPacket::Drag { pressed: true } => match self.drag_owner {
+                Some(cur) => cur == owner,
+                None => { self.drag_owner = Some(owner); self.backend.execute(InputPacket::Drag { pressed: true }) }
+            },
+            InputPacket::Drag { pressed: false } => self.drag_owner == Some(owner) && self.release(owner),
+            InputPacket::Click { .. } | InputPacket::Scroll { .. } if self.drag_owner.is_some() => false,
+            InputPacket::Move { .. } if self.drag_owner.is_some() && self.drag_owner != Some(owner) => false,
             other => self.backend.execute(other),
         }
     }
 
     fn release(&mut self, owner: OwnerId) -> bool {
-        if self.drag_owner != Some(owner) {
-            return true;
-        }
+        if self.drag_owner != Some(owner) { return true; }
         if !self.backend.execute(InputPacket::Drag { pressed: false }) {
             log_warn!("Failed to release drag; retaining owner for shutdown retry");
             return false;
@@ -134,24 +74,8 @@ impl InputWorkerState {
         true
     }
 
-    fn disconnect(&mut self, owner: OwnerId) {
-        self.release(owner);
-        if self.drag_owner.is_none() {
-            self.backend.disconnect();
-        }
-    }
-
-    fn shutdown(&mut self) {
-        if let Some(owner) = self.drag_owner {
-            self.release(owner);
-        }
-        self.backend.disconnect();
-    }
-
     fn media(&mut self, action: MediaAction) -> Option<String> {
-        if let Some(err) = self.capabilities(false).get(&action).cloned() {
-            return Some(err);
-        }
+        if let Some(err) = self.capabilities(false).get(&action).cloned() { return Some(err); }
         let ok = match action {
             MediaAction::Fullscreen => self.backend.double_click(),
             MediaAction::Rewind => self.backend.media_key("left"),
@@ -161,32 +85,22 @@ impl InputWorkerState {
         };
         if !ok {
             log_error!("Media input failed: {:?}", action);
-            self.failed_actions
-                .insert(action, "input_failed".to_string());
-            return Some("input_failed".to_string());
+            self.failed.insert(action, "input_failed".into());
+            return Some("input_failed".into());
         }
         None
     }
 }
 
-struct AudioWorkerState {
+struct AudioWorker {
     backend: Box<dyn AudioBackend>,
     revision: u64,
-    failed_actions: BTreeMap<MediaAction, String>,
+    failed: BTreeMap<MediaAction, String>,
     last_error: Option<(String, String)>,
 }
 
-impl AudioWorkerState {
-    fn new(backend: Box<dyn AudioBackend>) -> Self {
-        Self {
-            backend,
-            revision: 0,
-            failed_actions: BTreeMap::new(),
-            last_error: None,
-        }
-    }
-
-    fn error_code(err: &AudioError) -> &'static str {
+impl AudioWorker {
+    fn err_code(err: &AudioError) -> &'static str {
         match err {
             AudioError::Dependency(_) => "audio_dependency",
             AudioError::Permission(_) => "audio_permission",
@@ -196,94 +110,57 @@ impl AudioWorkerState {
     }
 
     fn observe(&mut self, reprobe: bool) -> AudioObservation {
-        if reprobe {
-            self.failed_actions.clear();
-        }
+        if reprobe { self.failed.clear(); }
         self.revision += 1;
         match self.backend.read() {
             Ok(state) => {
                 self.last_error = None;
-                AudioObservation {
-                    revision: self.revision,
-                    state: Some(state),
-                    errors: self.failed_actions.clone(),
-                }
+                AudioObservation { revision: self.revision, state: Some(state), errors: self.failed.clone() }
             }
             Err(err) => {
-                let code = Self::error_code(&err).to_string();
-                let detail = err.to_string();
+                let (code, detail) = (Self::err_code(&err).to_string(), err.to_string());
                 if self.last_error.as_ref() != Some(&(code.clone(), detail.clone())) {
                     log_warn!("System audio query failed ({code}): {detail}");
                     self.last_error = Some((code.clone(), detail));
                 }
-                let errors = MediaAction::AUDIO_ACTIONS
-                    .into_iter()
-                    .map(|a| (a, code.clone()))
-                    .collect();
-                AudioObservation {
-                    revision: self.revision,
-                    state: None,
-                    errors,
-                }
+                let errors = MediaAction::AUDIO_ACTIONS.into_iter().map(|a| (a, code.clone())).collect();
+                AudioObservation { revision: self.revision, state: None, errors }
             }
         }
     }
 
     fn media(&mut self, action: MediaAction) -> (Option<String>, AudioObservation) {
         let before = self.observe(false);
-        if let Some(err) = before.errors.get(&action).cloned() {
-            return (Some(err), before);
-        }
-        let Some(before_state) = before.state else {
-            return (Some("audio_unavailable".to_string()), before);
-        };
-
-        let (target_volume, target_mute, op_result) = match action {
-            MediaAction::Mute => {
-                let target_mute = !before_state.muted;
-                (None, target_mute, self.backend.set_muted(target_mute))
-            }
+        if let Some(err) = before.errors.get(&action).cloned() { return (Some(err), before); }
+        let Some(bs) = before.state else { return (Some("audio_unavailable".into()), before); };
+        let (target_vol, target_mute, res) = match action {
+            MediaAction::Mute => (None, !bs.muted, self.backend.set_muted(!bs.muted)),
             MediaAction::VolumeUp | MediaAction::VolumeDown => {
-                let delta = if action == MediaAction::VolumeUp {
-                    5.0
-                } else {
-                    -5.0
-                };
-                let target_volume = (before_state.volume + delta).clamp(0.0, 100.0);
-                let res = self
-                    .backend
-                    .set_volume(target_volume)
-                    .and_then(|_| self.backend.set_muted(false));
-                (Some(target_volume), false, res)
+                let tv = (bs.volume + if action == MediaAction::VolumeUp { 5.0 } else { -5.0 }).clamp(0.0, 100.0);
+                (Some(tv), false, self.backend.set_volume(tv).and_then(|_| self.backend.set_muted(false)))
             }
-            _ => return (Some("audio_unavailable".to_string()), before),
+            _ => return (Some("audio_unavailable".into()), before),
         };
-
-        if let Err(err) = op_result {
+        if let Err(err) = res {
             log_error!("System audio operation failed ({:?}): {err}", action);
-            let mut code = Self::error_code(&err);
-            if code == "audio_unavailable" {
-                code = "audio_failed";
-            }
-            self.failed_actions.insert(action, code.to_string());
-            return (Some(code.to_string()), self.observe(false));
+            let code = match Self::err_code(&err) { "audio_unavailable" => "audio_failed", c => c }.to_string();
+            self.failed.insert(action, code.clone());
+            return (Some(code), self.observe(false));
         }
-
         let after = self.observe(false);
-        let Some(after_state) = after.state else {
-            return (Some("audio_unavailable".to_string()), after);
-        };
-        let verified = after_state.muted == target_mute
-            && target_volume
-                .map(|target| (after_state.volume - target).abs() <= 1.0)
-                .unwrap_or(true);
-        if !verified {
-            self.failed_actions
-                .insert(action, "audio_not_verified".to_string());
-            return (Some("audio_not_verified".to_string()), self.observe(false));
+        let Some(as_) = after.state else { return (Some("audio_unavailable".into()), after); };
+        if as_.muted != target_mute || target_vol.is_some_and(|t| (as_.volume - t).abs() > 1.0) {
+            self.failed.insert(action, "audio_not_verified".into());
+            return (Some("audio_not_verified".into()), self.observe(false));
         }
         (None, after)
     }
+}
+
+fn call_worker<J, R>(tx: &Sender<J>, make: impl FnOnce(Sender<R>) -> J) -> Option<R> {
+    let (rtx, rrx) = mpsc::channel();
+    tx.send(make(rtx)).ok()?;
+    rrx.recv().ok()
 }
 
 pub struct MediaService {
@@ -294,197 +171,95 @@ pub struct MediaService {
 
 impl MediaService {
     pub fn new(input_backend: Box<dyn InputBackend>, audio_backend: Box<dyn AudioBackend>) -> Self {
-        let (input_tx, input_rx) = mpsc::channel::<InputJob>();
-        let (audio_tx, audio_rx) = mpsc::channel::<AudioJob>();
-
-        let input_thread = thread::Builder::new()
-            .name("remote-input".into())
-            .spawn(move || {
-                let mut state = InputWorkerState::new(input_backend);
-                while let Ok(job) = input_rx.recv() {
-                    match job {
-                        InputJob::Execute { owner, data, reply } => {
-                            let _ = reply.send(state.execute(owner, &data));
-                        }
-                        InputJob::Capabilities { reprobe, reply } => {
-                            let _ = reply.send(state.capabilities(reprobe));
-                        }
-                        InputJob::Media { action, reply } => {
-                            let _ = reply.send(state.media(action));
-                        }
-                        InputJob::Disconnect { owner, reply } => {
-                            state.disconnect(owner);
-                            let _ = reply.send(());
-                        }
-                        InputJob::Shutdown => {
-                            state.shutdown();
-                            break;
-                        }
+        let ((input_tx, input_rx), (audio_tx, audio_rx)) = (mpsc::channel(), mpsc::channel());
+        let in_t = thread::Builder::new().name("remote-input".into()).spawn(move || {
+            let mut st = InputWorker { backend: input_backend, drag_owner: None, failed: BTreeMap::new() };
+            while let Ok(job) = input_rx.recv() {
+                match job {
+                    InputJob::Execute { owner, data, reply } => { let _ = reply.send(st.execute(owner, &data)); }
+                    InputJob::Capabilities { reprobe, reply } => { let _ = reply.send(st.capabilities(reprobe)); }
+                    InputJob::Media { action, reply } => { let _ = reply.send(st.media(action)); }
+                    InputJob::Disconnect { owner, reply } => {
+                        st.release(owner);
+                        if st.drag_owner.is_none() { st.backend.disconnect(); }
+                        let _ = reply.send(());
+                    }
+                    InputJob::Shutdown => {
+                        if let Some(o) = st.drag_owner { st.release(o); }
+                        st.backend.disconnect();
+                        break;
                     }
                 }
-            })
-            .expect("spawn remote-input thread");
+            }
+        }).expect("spawn remote-input thread");
 
-        let audio_thread = thread::Builder::new()
-            .name("remote-audio".into())
-            .spawn(move || {
-                let mut state = AudioWorkerState::new(audio_backend);
-                while let Ok(job) = audio_rx.recv() {
-                    match job {
-                        AudioJob::Observe { reprobe, reply } => {
-                            let _ = reply.send(state.observe(reprobe));
-                        }
-                        AudioJob::Media { action, reply } => {
-                            let _ = reply.send(state.media(action));
-                        }
-                        AudioJob::Shutdown => break,
-                    }
+        let au_t = thread::Builder::new().name("remote-audio".into()).spawn(move || {
+            let mut st = AudioWorker { backend: audio_backend, revision: 0, failed: BTreeMap::new(), last_error: None };
+            while let Ok(job) = audio_rx.recv() {
+                match job {
+                    AudioJob::Observe { reprobe, reply } => { let _ = reply.send(st.observe(reprobe)); }
+                    AudioJob::Media { action, reply } => { let _ = reply.send(st.media(action)); }
+                    AudioJob::Shutdown => break,
                 }
-            })
-            .expect("spawn remote-audio thread");
+            }
+        }).expect("spawn remote-audio thread");
 
-        Self {
-            input_tx,
-            audio_tx,
-            handles: Mutex::new(vec![input_thread, audio_thread]),
-        }
+        Self { input_tx, audio_tx, handles: Mutex::new(vec![in_t, au_t]) }
     }
 
     pub fn execute_input(&self, owner: OwnerId, data: Vec<u8>) -> bool {
-        let (tx, rx) = mpsc::channel();
-        if self
-            .input_tx
-            .send(InputJob::Execute {
-                owner,
-                data,
-                reply: tx,
-            })
-            .is_err()
-        {
-            return false;
-        }
-        rx.recv().unwrap_or(false)
+        call_worker(&self.input_tx, |reply| InputJob::Execute { owner, data, reply }).unwrap_or(false)
     }
 
     pub fn release(&self, owner: OwnerId) {
-        let (tx, rx) = mpsc::channel();
-        if self
-            .input_tx
-            .send(InputJob::Disconnect { owner, reply: tx })
-            .is_ok()
-        {
-            let _ = rx.recv();
-        }
+        let _ = call_worker(&self.input_tx, |reply| InputJob::Disconnect { owner, reply });
     }
 
-    pub fn snapshot(
-        &self,
-        existing_obs: Option<AudioObservation>,
-        reprobe: bool,
-        request_id: Option<u32>,
-        query_id: Option<u64>,
-    ) -> MediaSnapshotJson {
+    pub fn snapshot(&self, existing_obs: Option<AudioObservation>, reprobe: bool, request_id: Option<u32>, query_id: Option<u64>) -> MediaSnapshotJson {
         let (in_tx, in_rx) = mpsc::channel();
-        let _ = self
-            .input_tx
-            .send(InputJob::Capabilities { reprobe, reply: in_tx });
-
-        let obs = match existing_obs {
-            Some(obs) => obs,
-            None => {
-                let (au_tx, au_rx) = mpsc::channel();
-                let _ = self
-                    .audio_tx
-                    .send(AudioJob::Observe { reprobe, reply: au_tx });
-                au_rx.recv().unwrap_or_else(|_| AudioObservation {
-                    revision: 0,
-                    state: None,
-                    errors: MediaAction::AUDIO_ACTIONS
-                        .into_iter()
-                        .map(|a| (a, "audio_unavailable".to_string()))
-                        .collect(),
-                })
-            }
-        };
-
-        let input_errors = in_rx.recv().unwrap_or_default();
-        let mut combined_errors = input_errors;
-        for (k, v) in obs.errors {
-            combined_errors.insert(k, v);
-        }
-
-        let capabilities = MediaAction::ALL
-            .into_iter()
-            .filter(|a| !combined_errors.contains_key(a))
-            .map(MediaAction::as_str)
-            .collect();
-        let unavailable = combined_errors
-            .into_iter()
-            .map(|(k, v)| (k.as_str(), v))
-            .collect();
-
+        let _ = self.input_tx.send(InputJob::Capabilities { reprobe, reply: in_tx });
+        let obs = existing_obs.unwrap_or_else(|| {
+            call_worker(&self.audio_tx, |reply| AudioJob::Observe { reprobe, reply }).unwrap_or_else(|| AudioObservation {
+                revision: 0,
+                state: None,
+                errors: MediaAction::AUDIO_ACTIONS.into_iter().map(|a| (a, "audio_unavailable".into())).collect(),
+            })
+        });
+        let mut errors = in_rx.recv().unwrap_or_default();
+        errors.extend(obs.errors);
         MediaSnapshotJson {
             kind: "media_snapshot",
             version: 1,
             revision: obs.revision,
             request_id,
             query_id,
-            capabilities,
-            unavailable,
-            state: MediaStateJson {
-                volume: obs.state.map(|s| s.volume),
-                muted: obs.state.map(|s| s.muted),
-                playing: None,
-                fullscreen: None,
-            },
+            capabilities: MediaAction::ALL.into_iter().filter(|a| !errors.contains_key(a)).map(MediaAction::as_str).collect(),
+            unavailable: errors.into_iter().map(|(k, v)| (k.as_str(), v)).collect(),
+            state: MediaStateJson { volume: obs.state.map(|s| s.volume), muted: obs.state.map(|s| s.muted), playing: None, fullscreen: None },
         }
     }
 
-    pub fn execute_media(
-        &self,
-        action: MediaAction,
-        request_id: u32,
-    ) -> (MediaResultJson, MediaSnapshotJson) {
-        let (error, status, observation) = if action.is_input() {
-            let (tx, rx) = mpsc::channel();
-            let _ = self.input_tx.send(InputJob::Media { action, reply: tx });
-            let err = rx
-                .recv()
-                .unwrap_or_else(|_| Some("input_failed".to_string()));
-            (err, "issued", None)
+    pub fn execute_media(&self, action: MediaAction, request_id: u32) -> (MediaResultJson, MediaSnapshotJson) {
+        let (error, status, obs) = if action.is_input() {
+            (call_worker(&self.input_tx, |reply| InputJob::Media { action, reply }).unwrap_or_else(|| Some("input_failed".into())), "issued", None)
         } else {
-            let (tx, rx) = mpsc::channel();
-            let _ = self.audio_tx.send(AudioJob::Media { action, reply: tx });
-            match rx.recv() {
-                Ok((err, obs)) => (err, "verified", Some(obs)),
-                Err(_) => (Some("audio_unavailable".to_string()), "verified", None),
+            match call_worker(&self.audio_tx, |reply| AudioJob::Media { action, reply }) {
+                Some((err, obs)) => (err, "verified", Some(obs)),
+                None => (Some("audio_unavailable".into()), "verified", None),
             }
         };
-
         let result = MediaResultJson {
-            kind: "media_result",
-            version: 1,
-            request_id,
-            action: action.as_str(),
-            status: if error.is_some() { "error" } else { status },
-            error_code: error,
+            kind: "media_result", version: 1, request_id, action: action.as_str(),
+            status: if error.is_some() { "error" } else { status }, error_code: error,
         };
-        let snapshot = self.snapshot(observation, false, Some(request_id), None);
-        (result, snapshot)
+        (result, self.snapshot(obs, false, Some(request_id), None))
     }
 
     pub fn close(&self) {
         let _ = self.input_tx.send(InputJob::Shutdown);
         let _ = self.audio_tx.send(AudioJob::Shutdown);
-        let handles = std::mem::take(&mut *self.handles.lock().unwrap());
-        for handle in handles {
-            let _ = handle.join();
-        }
+        for h in std::mem::take(&mut *self.handles.lock().unwrap()) { let _ = h.join(); }
     }
 }
 
-impl Drop for MediaService {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
+impl Drop for MediaService { fn drop(&mut self) { self.close(); } }

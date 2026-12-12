@@ -1,93 +1,43 @@
-interface ScrollStripCallbacks {
-    onScroll: (sx: number, sy: number) => void;
-}
-
 export class ScrollStripHandler {
-    private element: HTMLElement;
-    private callbacks: ScrollStripCallbacks;
-
-    // State
     private activePointerId: number | null = null;
-    private lastY: number = 0;
+    private lastY = 0;
     private accumulatorY = 0;
-
-    // Config
     public sensitivity = 1;
+    private element: HTMLElement;
+    private callbacks: { onScroll: (sx: number, sy: number) => void };
 
-    constructor(element: HTMLElement, callbacks: ScrollStripCallbacks) {
+    constructor(element: HTMLElement, callbacks: { onScroll: (sx: number, sy: number) => void }) {
         this.element = element;
         this.callbacks = callbacks;
-        this.initListeners();
-    }
-
-    public setSensitivity(val: number) {
-        this.sensitivity = val;
-    }
-
-    private initListeners() {
-        // Prevent default touch actions
-        const preventAll = (e: Event) => {
-            e.preventDefault();
-            e.stopPropagation();
-        };
-
-        this.element.addEventListener('touchstart', preventAll, { passive: false });
-        this.element.addEventListener('touchmove', preventAll, { passive: false });
-        this.element.addEventListener('touchend', preventAll, { passive: false });
-        this.element.addEventListener('touchcancel', preventAll, { passive: false });
-
-        this.element.addEventListener('pointerdown', this.handlePointerDown.bind(this));
-        this.element.addEventListener('pointermove', this.handlePointerMove.bind(this));
-        this.element.addEventListener('pointerup', this.handlePointerUp.bind(this));
-        this.element.addEventListener('pointercancel', this.handlePointerUp.bind(this));
-        this.element.addEventListener('lostpointercapture', this.handlePointerUp.bind(this));
-        document.addEventListener('visibilitychange', () => {
-            if (document.hidden) this.resetState();
-        });
+        const prevent = (e: Event) => { e.preventDefault(); e.stopPropagation(); };
+        for (const t of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) element.addEventListener(t, prevent, { passive: false });
+        element.addEventListener('pointerdown', e => this.onDown(e));
+        element.addEventListener('pointermove', e => this.onMove(e));
+        for (const t of ['pointerup', 'pointercancel', 'lostpointercapture'] as const) {
+            element.addEventListener(t, e => { if (this.activePointerId === e.pointerId) this.resetState(); });
+        }
+        document.addEventListener('visibilitychange', () => { if (document.hidden) this.resetState(); });
         window.addEventListener('pagehide', () => this.resetState());
     }
 
-    private handlePointerDown(e: PointerEvent) {
-        // Stop propagation so the parent touchpad handler doesn't steal capture
-        e.stopPropagation();
-        e.preventDefault();
+    public setSensitivity(val: number) { this.sensitivity = val; }
 
+    private onDown(e: PointerEvent) {
+        e.stopPropagation(); e.preventDefault();
         if (this.activePointerId !== null) return;
-
         this.activePointerId = e.pointerId;
         this.lastY = e.clientY;
         this.accumulatorY = 0;
-
         this.element.classList.add('active');
-
-        try {
-            this.element.setPointerCapture(e.pointerId);
-        } catch (err) {
-            // ignore
-        }
+        try { this.element.setPointerCapture(e.pointerId); } catch { /* ignore */ }
     }
 
-    private handlePointerMove(e: PointerEvent) {
+    private onMove(e: PointerEvent) {
         if (this.activePointerId !== e.pointerId) return;
-
-        const rawDy = e.clientY - this.lastY;
+        this.accumulatorY += (e.clientY - this.lastY) * this.sensitivity;
         this.lastY = e.clientY;
-
-        // Accumulate movement
-        this.accumulatorY += rawDy * this.sensitivity;
-
         const stepY = Math.trunc(this.accumulatorY);
-
-        if (stepY !== 0) {
-            this.accumulatorY -= stepY;
-            // Send scroll event (0 for X, stepY for Y)
-            this.callbacks.onScroll(0, stepY);
-        }
-    }
-
-    private handlePointerUp(e: PointerEvent) {
-        if (this.activePointerId !== e.pointerId) return;
-        this.resetState();
+        if (stepY) { this.accumulatorY -= stepY; this.callbacks.onScroll(0, stepY); }
     }
 
     public resetState() {
@@ -95,11 +45,6 @@ export class ScrollStripHandler {
         this.activePointerId = null;
         this.accumulatorY = 0;
         this.element.classList.remove('active');
-        if (id === null) return;
-        try {
-            this.element.releasePointerCapture(id);
-        } catch (err) {
-            // ignore
-        }
+        if (id !== null) { try { this.element.releasePointerCapture(id); } catch { /* ignore */ } }
     }
 }

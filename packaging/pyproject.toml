@@ -1,0 +1,21 @@
+[project]
+name = "remote-mouse-packaging"
+version = "0.1.0"
+requires-python = ">=3.13"
+dependencies = [
+    "Pillow>=10.0.0",
+    "websockets>=14.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.2",
+    "ruff>=0.14.10",
+]
+
+[tool.ruff]
+line-length = 100
+exclude = ["out"]
+
+[tool.ruff.lint]
+select = ["E", "F", "UP", "B", "SIM", "I"]

@@ -275,6 +275,8 @@ dependencies = [
 name = "remote-mouse-input"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "windows-input-proto",
  "windows-sys 0.59.0",
 ]
@@ -457,6 +459,7 @@ name = "windows-input-proto"
 version = "0.1.0"
 dependencies = [
  "sha2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

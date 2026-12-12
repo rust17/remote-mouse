@@ -4,10 +4,10 @@
 
 ## 本地打包
 
-先安装 **Node.js 22、uv 和 Python 3.13**，在仓库根目录运行：
+先安装 **Node.js 22、Rust、uv 和 Python 3.13**，在仓库根目录运行：
 
 ```bash
-uv run --frozen --project server python packaging/build.py
+uv run --project packaging python packaging/build.py
 ```
 
 脚本会自动安装依赖、构建网页，再打包电脑端。它只为当前电脑的系统和芯片打包；同一平台的旧构建文件会被替换。
@@ -23,7 +23,7 @@ uv run --frozen --project server python packaging/build.py
 需要指定版本，可以加 `--version`；这只改变打包版本，不会发布：
 
 ```bash
-uv run --frozen --project server python packaging/build.py --version 1.2.3
+uv run --project packaging python packaging/build.py --version 1.2.3
 ```
 
 Linux 所需依赖可这样安装；没有桌面环境时，在构建命令前加 `xvfb-run -a`：
@@ -34,20 +34,21 @@ sudo apt-get install xvfb xauth libx11-6 libxtst6 xclip pulseaudio-utils
 
 Windows 安装及首次启动时会默认启用 UAC 弹窗中的鼠标控制（需要一次管理员确认），托盘菜单不单独提供开关；卸载时自动移除该服务。
 
-系统音量依赖：macOS 使用系统 `osascript`（先通过 Core Audio 检查默认输出设备）；Windows 的 `pycaw` / `comtypes` 仅在 Windows 安装，并由冻结配置收集；Linux 需安装 `pactl`（`pulseaudio-utils`），运行 PulseAudio 或 PipeWire 的 `pipewire-pulse` 兼容服务。音频依赖、权限或输出设备不可用时只禁用受影响的媒体控制。
+系统音量依赖：macOS 使用系统 `osascript`（先通过 Core Audio 检查默认输出设备）；Windows 使用原生 Core Audio COM 接口；Linux 需安装 `pactl`（`pulseaudio-utils`），运行 PulseAudio 或 PipeWire 的 `pipewire-pulse` 兼容服务。音频依赖、权限或输出设备不可用时只禁用受影响的媒体控制。
 
 ## 检查打包结果
 
 运行测试：
 
 ```bash
-uv run --frozen --project server pytest server/src/tests packaging/tests
+cargo test --workspace --manifest-path server-rs/Cargo.toml
+uv run --project packaging pytest packaging/tests
 ```
 
 以 macOS M 系列芯片为例，下面的命令会启动打包后的程序，检查网页和连接，再关闭程序，不会操作鼠标和键盘：
 
 ```bash
-uv run --frozen --project server python packaging/smoke.py --products packaging/out/macos-arm64/products
+uv run --project packaging python packaging/smoke.py --products packaging/out/macos-arm64/products
 ```
 
 其他平台换成对应的结果目录。Linux 检查在无桌面环境下需要加 `PYSTRAY_BACKEND=xorg xvfb-run -a`。**Windows 的安装检查会安装、重装和卸载程序，只能在临时虚拟机或 CI 中运行**，避免影响已有安装。

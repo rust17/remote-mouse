@@ -1,7 +1,5 @@
 import type { MediaSnapshot } from '../core/protocol';
 
-const DISPLAY_TIME = 1600;
-
 export class VolumeToast {
     private element: HTMLElement;
     private value: HTMLOutputElement;
@@ -17,26 +15,22 @@ export class VolumeToast {
 
     public update(state: MediaSnapshot['state'] | null) {
         this.state = state;
-        const volume = state?.volume;
-        const text = volume === null || volume === undefined ? '—' : `${Math.round(volume)}%`;
+        const vol = state?.volume;
+        const text = vol == null ? '—' : `${Math.round(vol)}%`;
         if (this.value.textContent !== text) this.value.textContent = text;
-        if (volume === null || volume === undefined || state?.muted === null) {
-            this.meter.removeAttribute('aria-valuenow');
-            this.hide();
-            return;
-        }
-        const level = Math.max(0, Math.min(100, volume));
+        if (vol == null || state?.muted === null) { this.meter.removeAttribute('aria-valuenow'); this.hide(); return; }
+        const level = Math.max(0, Math.min(100, vol));
         this.element.style.setProperty('--volume-level', `${level}%`);
-        this.element.dataset.volumeLevel = state?.muted ? 'muted' : volume === 0 ? 'off' : volume < 50 ? 'low' : 'high';
+        this.element.dataset.volumeLevel = state?.muted ? 'muted' : vol === 0 ? 'off' : vol < 50 ? 'low' : 'high';
         this.meter.setAttribute('aria-valuenow', String(level));
     }
 
     public show() {
-        if (this.state?.volume === null || this.state?.volume === undefined || this.state.muted === null) return;
+        if (this.state?.volume == null || this.state.muted === null) return;
         if (this.timer !== null) clearTimeout(this.timer);
         this.element.classList.add('visible');
         this.element.setAttribute('aria-hidden', 'false');
-        this.timer = window.setTimeout(() => this.hide(), DISPLAY_TIME);
+        this.timer = window.setTimeout(() => this.hide(), 1600);
     }
 
     public hide() {
