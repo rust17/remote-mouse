@@ -4,9 +4,12 @@ import type { ControlMode } from '../input/touchpad';
 import { i18n } from '../core/i18n';
 import { VolumeToast } from './volume-toast';
 import { installNativeHapticTargets } from './native-haptics';
+import { ButtonFeedbackController } from './button-feedback';
+import type { WebHaptics } from 'web-haptics';
 
 const TIMEOUT = 3000;
 const KNOWN_ERRORS = new Set(['input_permission', 'input_unsupported', 'drag_busy', 'audio_dependency', 'audio_permission', 'audio_no_device', 'audio_unavailable']);
+const REPEATABLE_MEDIA = new Set<MediaAction>(['rewind', 'forward', 'volume_down', 'volume_up']);
 
 export class MediaControls {
     private connected = false;
@@ -32,25 +35,63 @@ export class MediaControls {
 
     private root: HTMLElement;
     private send: (data: ArrayBuffer | Uint8Array) => boolean;
+    private buttonFeedback: ButtonFeedbackController;
 
-    constructor(root: HTMLElement, send: (data: ArrayBuffer | Uint8Array) => boolean, keepFocus: () => void) {
+    constructor(root: HTMLElement, send: (data: ArrayBuffer | Uint8Array) => boolean, keepFocus: () => void, haptics?: WebHaptics) {
         this.root = root;
         this.send = send;
         this.volumeToast = new VolumeToast(root.querySelector<HTMLElement>('#volume-toast')!);
         root.querySelector<HTMLButtonElement>('#btn-fullscreen')!.dataset.media = 'fullscreen';
+        this.buttonFeedback = new ButtonFeedbackController(root, {
+            resolveButton: target => this.getMediaButton(target),
+            isInteractive: btn => !(btn as HTMLButtonElement).disabled && !btn.closest('[hidden]'),
+            isRepeatable: btn => REPEATABLE_MEDIA.has(btn.dataset.media as MediaAction),
+            onSlopActivate: btn => {
+                this.activateMediaButton(btn as HTMLButtonElement);
+                keepFocus();
+            },
+            onRepeat: btn => {
+                const fired = this.activateMediaButton(btn as HTMLButtonElement);
+                if (fired) keepFocus();
+                return fired;
+            },
+            onHaptic: () => haptics?.trigger('light'),
+        });
         this.buttons().forEach(btn => {
-            btn.addEventListener('pointerdown', e => { if (!(e.target as HTMLElement).classList.contains('native-haptic-switch')) e.preventDefault(); });
             btn.addEventListener('click', () => {
+                if (this.buttonFeedback.consumeSuppressedClick(btn)) return;
                 if (!btn.disabled) {
-                    const action = btn.dataset.media as MediaAction;
-                    if (this.resumeUntil > Date.now()) { this.queuedAction = action; this.feedback = 'media.waiting'; this.render(); }
-                    else if (!this.resumeUntil) this.request(action);
+                    this.buttonFeedback.flashAfterglow(btn);
+                    this.activateMediaButton(btn);
                 }
                 keepFocus();
             });
         });
         document.addEventListener('visibilitychange', () => { if (document.hidden) this.volumeToast.hide(); this.updatePolling(); });
         this.render();
+    }
+
+    private getMediaButton(target: EventTarget | null): HTMLButtonElement | null {
+        if (!(target instanceof Element)) return null;
+        return target.closest<HTMLButtonElement>('button[data-media]')
+            ?? target.closest('.native-haptic-target')?.querySelector<HTMLButtonElement>('button[data-media]')
+            ?? null;
+    }
+
+    private activateMediaButton(btn: HTMLButtonElement): boolean {
+        if (btn.disabled) return false;
+        const action = btn.dataset.media as MediaAction;
+        if (this.resumeUntil > Date.now()) {
+            this.queuedAction = action;
+            this.feedback = 'media.waiting';
+            this.render();
+            return true;
+        }
+        if (!this.resumeUntil) {
+            this.request(action);
+            return true;
+        }
+        return false;
     }
 
     public beginResume() {
@@ -80,6 +121,7 @@ export class MediaControls {
 
     public setConnected(connected: boolean) {
         this.clearProbe();
+        if (!connected) this.buttonFeedback.reset();
         this.connected = connected;
         this.snapshot = null; this.revision = -1; this.nextQueryId = 0; this.snapshotAt = 0;
         this.pending.forEach(p => clearTimeout(p.timer)); this.pending.clear(); this.completed.clear();
@@ -92,7 +134,7 @@ export class MediaControls {
     }
 
     public setMode(mode: ControlMode) {
-        if (this.mode !== mode) this.endResume();
+        if (this.mode !== mode) { this.endResume(); this.buttonFeedback.reset(); }
         this.mode = mode;
         if (mode !== 'tv') this.volumeToast.hide();
         this.updatePolling();

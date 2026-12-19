@@ -1,6 +1,10 @@
 import { readPreference, writePreference } from '../core/preferences';
 import { WebHaptics } from 'web-haptics';
 import { i18n } from '../core/i18n';
+import { ButtonFeedbackController } from '../ui/button-feedback';
+
+const REPEATABLE_KEYS = new Set(['up', 'down', 'left', 'right', 'backspace']);
+const MODIFIER_BITS: Record<string, number> = { ctrl: 1, shift: 2, alt: 4, win: 8 };
 
 interface KeyboardCallbacks {
     onText: (text: string) => boolean | void;
@@ -27,6 +31,7 @@ export class KeyboardHandler {
     private callbacks: KeyboardCallbacks;
     private haptics: WebHaptics;
     private panel?: InputPanel;
+    private fnFeedback?: ButtonFeedbackController;
 
     constructor(
         inputEl: HTMLInputElement, toggleBtn: HTMLElement, fnPanelEl: HTMLElement,
@@ -48,7 +53,7 @@ export class KeyboardHandler {
     public getActiveModifiers() { return this.activeModifiers; }
     private currentInput() { return this.inputMode === 'draft' && this.panel ? this.panel.draft : this.inputEl; }
     public restoreFocus() { if (this.isOpen && !this.focusSuspended) this.currentInput().focus({ preventScroll: true }); }
-    public suspendFocus() { this.focusSuspended = true; this.currentInput().blur(); }
+    public suspendFocus() { this.focusSuspended = true; this.fnFeedback?.reset(); this.currentInput().blur(); }
     public resumeFocus() { this.focusSuspended = false; this.restoreFocus(); }
 
     private setOpen(show: boolean) {
@@ -162,32 +167,43 @@ export class KeyboardHandler {
         });
     }
 
+    private activateFnButton(target: HTMLElement) {
+        this.restoreFocus();
+        const mod = target.getAttribute('data-modifier'), key = target.getAttribute('data-key');
+        if (mod && MODIFIER_BITS[mod]) {
+            this.activeModifiers ^= MODIFIER_BITS[mod];
+            const on = !!(this.activeModifiers & MODIFIER_BITS[mod]);
+            target.classList.toggle('active', on);
+            target.setAttribute('aria-pressed', String(on));
+        } else if (key) this.keyAction(key);
+    }
+
     private initFnKeys() {
-        const bits: Record<string, number> = { ctrl: 1, shift: 2, alt: 4, win: 8 };
+        this.fnFeedback = new ButtonFeedbackController(this.fnPanelEl, {
+            resolveButton: target => this.getFnButton(target),
+            isRepeatable: btn => {
+                const key = btn.getAttribute('data-key');
+                return key !== null && REPEATABLE_KEYS.has(key);
+            },
+            shouldAfterglow: btn => !btn.hasAttribute('data-modifier'),
+            onSlopActivate: btn => this.activateFnButton(btn),
+            onRepeat: btn => {
+                const key = btn.getAttribute('data-key');
+                if (!key) return false;
+                this.restoreFocus();
+                this.callbacks.onKeyAction(key, this.activeModifiers);
+                return true;
+            },
+            onRepeatEnd: () => { if (this.activeModifiers) this.resetModifiers(); },
+            onHaptic: () => this.haptics.trigger('light'),
+        });
         this.fnPanelEl.addEventListener('click', e => {
             const target = this.getFnButton(e.target);
             if (!target || target.hasAttribute('disabled') || target.closest('[hidden]')) return;
-            this.restoreFocus();
-            const mod = target.getAttribute('data-modifier'), key = target.getAttribute('data-key');
-            if (mod && bits[mod]) {
-                this.activeModifiers ^= bits[mod];
-                const on = !!(this.activeModifiers & bits[mod]);
-                target.classList.toggle('active', on);
-                target.setAttribute('aria-pressed', String(on));
-            } else if (key) this.keyAction(key);
+            if (this.fnFeedback?.consumeSuppressedClick(target)) return;
+            this.fnFeedback?.flashAfterglow(target);
+            this.activateFnButton(target);
         });
-        this.fnPanelEl.addEventListener('pointerdown', e => {
-            const target = this.getFnButton(e.target);
-            if (!target) return;
-            this.keepFocusPointerDown(e);
-            if (!target.hasAttribute('data-modifier')) target.classList.add('active');
-        });
-        const clearActive = (e: PointerEvent) => {
-            const target = this.getFnButton(e.target);
-            if (!target || target.hasAttribute('data-modifier') || (e.type === 'pointerout' && this.getFnButton(e.relatedTarget) === target)) return;
-            target.classList.remove('active');
-        };
-        for (const t of ['pointerup', 'pointerout', 'pointercancel'] as const) this.fnPanelEl.addEventListener(t, clearActive);
     }
 
     private getFnButton(target: EventTarget | null): HTMLElement | null {
@@ -196,6 +212,7 @@ export class KeyboardHandler {
     }
 
     public resetModifiers() {
+        this.fnFeedback?.reset();
         this.activeModifiers = 0;
         this.fnPanelEl.querySelectorAll('.modifier').forEach(el => { el.classList.remove('active'); el.setAttribute('aria-pressed', 'false'); });
     }

@@ -76,7 +76,7 @@ class RemoteMouseApp {
             }
         );
 
-        this.media = new MediaControls(app, data => this.transport.send(data), () => this.keyboard.restoreFocus());
+        this.media = new MediaControls(app, data => this.transport.send(data), () => this.keyboard.restoreFocus(), this.haptics);
 
         new ControlModeController(app, mode => {
             this.touchpad.setMode(mode);
